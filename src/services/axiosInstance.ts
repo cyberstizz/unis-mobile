@@ -4,6 +4,8 @@
 import axios, { AxiosInstance, InternalAxiosRequestConfig, AxiosResponse } from 'axios';
 import * as SecureStore from 'expo-secure-store';
 import { Platform } from 'react-native';
+import { clearAllQueueState } from '../utils/queuePersistence';
+import { getActing, setActing } from '../utils/teamActing';
 
 // API Base URL Configuration
 // - Android Emulator uses 10.0.2.2 to reach host's localhost
@@ -61,6 +63,13 @@ axiosInstance.interceptors.request.use(
         config.headers.Authorization = `Bearer ${token}`;
       }
 
+      // A team member working on an artist's page (utils/teamActing.ts). The
+      // backend honours this on dashboard requests only.
+      const acting = token ? getActing() : null;
+      if (acting?.artistId) {
+        config.headers['X-Unis-Act-As'] = acting.artistId;
+      }
+
       // Tells the server which app made the request, so plays and activity can
       // be split by platform in the admin Metrics page (web sends 'web').
       config.headers['X-Unis-Platform'] = Platform.OS === 'ios' ? 'ios' : 'android';
@@ -112,6 +121,10 @@ axiosInstance.interceptors.response.use(
       if (hadSession) {
         console.log('[API] 401 Unauthorized - session ended');
         await SecureStore.deleteItemAsync('token');
+        // The saved play queue is per-user: the next account to sign in on
+        // this phone must not inherit it.
+        clearAllQueueState();
+        setActing(null);
         sessionExpiredListeners.forEach((fn) => {
           try { fn(); } catch { /* ignore */ }
         });
@@ -153,6 +166,8 @@ export const logoutUser = async (): Promise<void> => {
     console.warn('Logout request failed', err);
   } finally {
     await SecureStore.deleteItemAsync('token');
+    setActing(null);
+    clearAllQueueState();
   }
 };
 

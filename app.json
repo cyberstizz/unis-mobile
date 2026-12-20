@@ -33,6 +33,19 @@
       "expo-font",
       "@maplibre/maplibre-react-native",
       "expo-navigation-bar",
+      [
+        "react-native-audio-api",
+        {
+          "iosBackgroundMode": true,
+          "androidForegroundService": true,
+          "androidFSTypes": ["mediaPlayback"],
+          "androidPermissions": [
+            "android.permission.FOREGROUND_SERVICE",
+            "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"
+          ],
+          "enableFFmpeg": true
+        }
+      ]
     ],
     "extra": {
       "eas": {

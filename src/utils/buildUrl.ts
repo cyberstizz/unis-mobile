@@ -1,4 +1,6 @@
-const PUBLIC_R2_BASE = 'https://pub-fdce5bcbb7b14f3ead9299d58be5fbe6.r2.dev';
+// src/utils/buildUrl.ts — mobile copy of web src/utils/buildUrl.js.
+// Media is served from the custom CDN domain (cdn.unismusic.com), same as web.
+const PUBLIC_R2_BASE = 'https://cdn.unismusic.com';
 
 // Media host for relative paths. Web uses VITE_API_BASE_URL; on mobile the
 // deployed backend host is fixed (same host axiosInstance/getMediaUrl use,
@@ -28,8 +30,10 @@ export function buildUrl(url: string | null | undefined): string | null {
 
   // ── Private R2 → rewrite to public CDN ──
   if (cleaned.includes('r2.cloudflarestorage.com')) {
-    // Pattern 3: .../unis-media/uploads/filename.ext
-    const unisBucketIndex = cleaned.indexOf('/unis-media/uploads/');
+    // Pattern 3: .../unis-media/<folder>/filename.ext — uploads/, motion/
+    //   (motion covers) or any folder the backend adds later. The CDN serves
+    //   the bucket's contents at its root, so the bucket name is dropped.
+    const unisBucketIndex = cleaned.indexOf('/unis-media/');
     if (unisBucketIndex !== -1) {
       const relativePath = cleaned.slice(unisBucketIndex + '/unis-media'.length);
       return safeEncode(`${PUBLIC_R2_BASE}${relativePath}`);

@@ -5,7 +5,8 @@ import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-cont
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import * as Font from 'expo-font';
 import { AuthProvider, useAuth } from './src/context/AuthContext';
-import { PlayerProvider, usePlayer } from './src/context/PlayerContext';
+import { PlayerProvider } from './src/context/PlayerContext';
+import { TeamProvider } from './src/context/TeamContext';
 import { FeedbackProvider } from './src/context/FeedbackContext';
 import { RewardProvider } from './src/context/RewardContext';
 import AppNavigator from './src/navigation/AppNavigator';
@@ -13,7 +14,7 @@ import Player from './src/components/Player';
 import SongNotification from './src/components/SongNotification';
 import WinnersNotification from './src/components/WinnersNotification';
 import * as NavigationBar from 'expo-navigation-bar';
-import PlayChoiceModal from './src/components/PlayChoiceModal';
+import { hydrateDeviceStore } from './src/utils/deviceStore';
 
 
 
@@ -21,13 +22,8 @@ import PlayChoiceModal from './src/components/PlayChoiceModal';
 const AppContent: React.FC = () => {
   const insets = useSafeAreaInsets();
   const { user } = useAuth();
-  const { clearPlayer } = usePlayer();
-
-  useEffect(() => {
-  if (!user) {
-    clearPlayer();
-  }
-}, [user]);
+  // Sign-out clears the player inside PlayerContext (it also wipes the saved
+  // queue), so nothing here needs to.
 
 useEffect(() => {
   if (Platform.OS === 'android') {
@@ -53,7 +49,6 @@ useEffect(() => {
           <SongNotification />
           <WinnersNotification />
           <Player />
-          <PlayChoiceModal />
         </>
       )}
 
@@ -65,6 +60,13 @@ useEffect(() => {
 
 export default function App() {
   const [fontsLoaded, setFontsLoaded] = useState(false);
+  // Saved settings and the play queue (utils/deviceStore) are read before the
+  // app renders, so screens and the player start with them in place.
+  const [storeReady, setStoreReady] = useState(false);
+
+  useEffect(() => {
+    hydrateDeviceStore().finally(() => setStoreReady(true));
+  }, []);
 
   useEffect(() => {
     async function loadFonts() {
@@ -81,7 +83,7 @@ export default function App() {
     loadFonts();
   }, []);
 
-  if (!fontsLoaded) {
+  if (!fontsLoaded || !storeReady) {
     return (
       <View style={styles.container}>
         <StatusBar style="light" />
@@ -98,9 +100,11 @@ export default function App() {
               [data-theme] off the DOM instead). */}
           <FeedbackProvider>
             <RewardProvider>
-              <PlayerProvider>
-                <AppContent />
-              </PlayerProvider>
+              <TeamProvider>
+                <PlayerProvider>
+                  <AppContent />
+                </PlayerProvider>
+              </TeamProvider>
             </RewardProvider>
           </FeedbackProvider>
         </AuthProvider>

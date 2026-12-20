@@ -14,7 +14,7 @@ import { createNavigationContainerRef, DrawerActions } from '@react-navigation/n
 export const navigationRef = createNavigationContainerRef<any>();
 
 const DRAWER_SCREENS = new Set([
-  'Home', 'Vote', 'Find', 'Discover', 'Leaderboards', 'Settings', 'Earnings', 'Playlists', 'Milestones', 'Charts', 'Messages', 'Help', 'Plus',
+  'Home', 'Vote', 'Find', 'Discover', 'Settings', 'Earnings', 'Playlists', 'Charts', 'Messages', 'Help', 'Plus',
 ]);
 
 export function openScreen(name: string, params?: Record<string, any>) {
