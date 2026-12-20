@@ -30,6 +30,7 @@
 import React from 'react';
 import { View, StyleSheet } from 'react-native';
 import { usePlayer } from '../context/PlayerContext';
+import { useBottomBarLift } from '../utils/bottomBar';
 import Header from './Header';
 import Footer from './Footer';
 
@@ -49,15 +50,22 @@ interface LayoutProps {
   hideFooter?: boolean;
 }
 
+// When a track is loaded the mini player overlays ~90px above the bottom bar.
+const MINI_PLAYER_SPACE = 90;
+
 const Layout: React.FC<LayoutProps> = ({ children, showFooter = false, hideFooter = false }) => {
   const { currentMedia } = usePlayer();
+  const barLift = useBottomBarLift();
   const footerVisible = showFooter && !hideFooter;
+  // Room for what sits over the bottom of the screen: the bottom bar, and the
+  // mini player on top of it when a song is loaded.
+  const bottomPad = barLift + (currentMedia ? MINI_PLAYER_SPACE : 0);
 
   return (
     <View style={styles.layout}>
       <Header />
 
-      <View style={[styles.content, currentMedia && styles.contentWithPlayer]}>
+      <View style={[styles.content, bottomPad > 0 && { paddingBottom: bottomPad }]}>
         {children}
       </View>
 
@@ -73,12 +81,6 @@ const styles = StyleSheet.create({
   },
   content: {
     flex: 1,
-  },
-  // When a track is loaded the mini-player overlays the bottom ~90px; pad the
-  // content so the last row clears it. (Carried over verbatim from the old
-  // inline LayoutWrapper.)
-  contentWithPlayer: {
-    paddingBottom: 90,
   },
 });
 

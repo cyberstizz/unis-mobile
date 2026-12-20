@@ -13,12 +13,16 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { ActivityIndicator, Image, ImageBackground, Pressable, StyleSheet, Text, View } from 'react-native';
 import Svg, { Circle, Text as SvgText } from 'react-native-svg';
 import { LinearGradient } from 'expo-linear-gradient';
-import { ArrowRight, Check, Megaphone, Play, RefreshCw, Trophy } from 'lucide-react-native';
+import { ArrowRight, Bell, Check, Megaphone, Play, RefreshCw } from 'lucide-react-native';
 import axiosInstance from '../services/axiosInstance';
 import { buildUrl } from '../utils/buildUrl';
 import { SetupStep } from '../utils/artistSetupSteps';
 import { BroadcastComposer } from './SupporterSection';
 import { useUnisTheme } from '../theme/unisTheme';
+import LiveStanding from './LiveStanding';
+import { RELEASE_TYPE_LABEL } from '../utils/releases';
+import { fetchReach } from '../utils/releaseAlerts';
+import { openScreen } from '../navigation/navigationRef';
 
 const formatNumber = (n: any) => Math.round(Number(n || 0)).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
 const initialOf = (name?: string) => (name ? name.charAt(0).toUpperCase() : '?');
@@ -31,7 +35,6 @@ const formatDelta = (delta: any) => {
   return { text: `${n > 0 ? '+' : '−'}${formatNumber(Math.abs(n))}`, tone: n > 0 ? ('up' as const) : ('down' as const) };
 };
 
-const RANK_PERIOD_LABEL: Record<string, string> = { today: 'Yesterday', week: 'This week', month: 'This month', year: 'This year' };
 const RING_C = 2 * Math.PI * 26;
 
 function useArtistRead(url: string | null) {
@@ -159,42 +162,68 @@ const WeekStats: React.FC<{ artistId: string; totals: Record<string, number> }> 
   );
 };
 
-// ── Where you stand ──
-const Standing: React.FC<{ artistId: string; latestWin: string | null; onOpenRaces: () => void }> = ({ artistId, latestWin, onOpenRaces }) => {
+// ── Latest release ──
+// The latest alert when there is one (a release or a song, with how many
+// followers it reached); otherwise the latest release.
+const daysSince = (iso?: string | null) => {
+  const ts = Date.parse(iso || '');
+  if (Number.isNaN(ts)) return null;
+  const now = new Date();
+  const then = new Date(ts);
+  const a = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const b = new Date(then.getFullYear(), then.getMonth(), then.getDate()).getTime();
+  return Math.max(0, Math.round((a - b) / 86400000));
+};
+const outLine = (days: number | null) => (days == null ? '' : days === 0 ? 'out today' : days === 1 ? 'out 1 day' : `out ${days} days`);
+
+const LatestRelease: React.FC<{ releases: any[]; songs: any[] }> = ({ releases, songs }) => {
   const t = useUnisTheme();
-  const { data, loading, error, retry } = useArtistRead(artistId ? `/v1/artist-analytics/artist/${artistId}/territory-rank` : null);
-  const period = data?.defaultPeriod && data?.periods?.[data.defaultPeriod] ? data.defaultPeriod : 'week';
-  const rows = (data?.periods?.[period] || []).slice(0, 4);
+  const [reach, setReach] = useState<any>(null);
+  const [loaded, setLoaded] = useState(false);
+  useEffect(() => {
+    let active = true;
+    fetchReach().then((r: any) => { if (active) setReach(r); }).catch(() => {}).finally(() => { if (active) setLoaded(true); });
+    return () => { active = false; };
+  }, []);
+  const latest = releases?.[0] || null;
+  if (!loaded && !latest) return null;
+  let item: any = null;
+  if (reach && (reach.kind === 'SONG' || reach.releaseId)) {
+    item = {
+      kind: reach.kind, id: reach.kind === 'RELEASE' ? reach.releaseId : reach.songId, title: reach.title, cover: reach.coverUrl,
+      type: reach.kind === 'RELEASE' ? (RELEASE_TYPE_LABEL as any)[reach.releaseType] || 'Release' : 'Song',
+      at: reach.at, reach: reach.reach, newFollowers: reach.newFollowersSince,
+    };
+  } else if (latest) {
+    item = { kind: 'RELEASE', id: latest.releaseId, title: latest.title, cover: latest.coverUrl, type: (RELEASE_TYPE_LABEL as any)[latest.type] || 'Release', at: latest.releasedAt, reach: null, newFollowers: null };
+  }
+  if (!item) return null;
+  const tracks = (songs || []).filter((s: any) => (item.kind === 'RELEASE' ? s.releaseId === item.id : String(s.songId || s.id) === String(item.id)));
+  const plays = tracks.reduce((n: number, s: any) => n + Number(s.playCount || s.plays || 0), 0);
+  const likes = tracks.reduce((n: number, s: any) => n + Number(s.likes || s.likeCount || 0), 0);
+  const votes = tracks.reduce((n: number, s: any) => n + Number(s.votes || s.voteCount || 0), 0);
+  const cover = buildUrl(item.cover);
+  const open = () => (item.kind === 'RELEASE' ? openScreen('Release', { releaseId: item.id }) : openScreen('Song', { songId: item.id }));
   return (
     <Card>
-      <Text style={styles.cardTitle}>Where you <Text style={styles.em}>stand</Text></Text>
-      {loading ? (
-        <CardLoading label="Loading your rank…" />
-      ) : error ? (
-        <CardError onRetry={retry} />
-      ) : data?.status === 'calculating' || rows.length === 0 ? (
-        <Text style={styles.note}>Ranks are worked out once a night. Yours will show here after the next update.</Text>
-      ) : (
-        <>
-          <Text style={styles.sub}>{RANK_PERIOD_LABEL[period] || 'Latest'}, as of last night</Text>
-          {rows.map((row: any) => (
-            <View key={row.jurisdictionId} style={styles.standRow}>
-              <View style={{ flex: 1 }}>
-                <Text style={styles.standName}>{row.jurisdictionName}</Text>
-                {row.genreRank != null && data.genreName && <Text style={styles.note}>#{row.genreRank} in {data.genreName}</Text>}
-              </View>
-              <Text style={[styles.standRank, { color: t.textAccent }]}>{row.overallRank != null ? `#${formatNumber(row.overallRank)}` : '—'}</Text>
-            </View>
-          ))}
-        </>
-      )}
-      {latestWin && (
-        <View style={styles.win}>
-          <Trophy size={16} color="#C49A0A" />
-          <Text style={styles.winText}>Latest win: {latestWin}</Text>
+      <Text style={styles.cardTitle}>Latest <Text style={styles.em}>release</Text></Text>
+      <Pressable onPress={open} style={styles.latestItem} accessibilityRole="button">
+        {cover ? <Image source={{ uri: cover }} style={styles.latestArt} /> : <View style={[styles.latestArt, { backgroundColor: t.soft }]} />}
+        <View style={{ flex: 1, minWidth: 0 }}>
+          <Text style={[styles.tag, { color: t.textAccent }]}>{item.type}{item.at ? ` · ${outLine(daysSince(item.at))}` : ''}</Text>
+          <Text style={styles.latestTitle} numberOfLines={1}>{item.title}</Text>
+          <Text style={styles.note}>{formatNumber(plays)} plays · {formatNumber(likes)} likes · {formatNumber(votes)} votes</Text>
+        </View>
+      </Pressable>
+      {item.reach != null && (
+        <View style={styles.reachRow}>
+          <Bell size={16} color={t.textAccent} />
+          <Text style={styles.sub}>
+            Sent to <Text style={{ fontWeight: '800', color: '#fff' }}>{formatNumber(item.reach)} {item.reach === 1 ? 'follower' : 'followers'}</Text>
+            {item.newFollowers > 0 ? ` · ${formatNumber(item.newFollowers)} new ${item.newFollowers === 1 ? 'follower' : 'followers'} since` : ''}
+          </Text>
         </View>
       )}
-      <LinkBtn label="Open Races" onPress={onOpenRaces} color={t.textAccent} />
     </Card>
   );
 };
@@ -228,7 +257,7 @@ const Balance: React.FC<{ earningsSummary: any; phoneVerified: boolean; onVerify
 };
 
 // ── Supporters ──
-const Supporters: React.FC<{ artistId: string; fallbackCount: number; onOpenFans: () => void }> = ({ artistId, fallbackCount, onOpenFans }) => {
+const Supporters: React.FC<{ artistId: string; fallbackCount: number; onOpenFans: () => void; canMessage?: boolean }> = ({ artistId, fallbackCount, onOpenFans, canMessage = true }) => {
   const t = useUnisTheme();
   const { data, loading, error, retry } = useArtistRead(artistId ? `/v1/artist-analytics/artist/${artistId}/supporters` : null);
   const [composerOpen, setComposerOpen] = useState(false);
@@ -262,10 +291,12 @@ const Supporters: React.FC<{ artistId: string; fallbackCount: number; onOpenFans
               )}
             </View>
           )}
-          <Pressable onPress={() => setComposerOpen(true)} style={[styles.cta, { backgroundColor: t.primary }]}>
-            <Megaphone size={15} color="#fff" />
-            <Text style={styles.ctaText}>Message all supporters</Text>
-          </Pressable>
+          {canMessage && (
+            <Pressable onPress={() => setComposerOpen(true)} style={[styles.cta, { backgroundColor: t.primary }]}>
+              <Megaphone size={15} color="#fff" />
+              <Text style={styles.ctaText}>Message all supporters</Text>
+            </Pressable>
+          )}
         </>
       )}
       <LinkBtn label="Open Fans" onPress={onOpenFans} color={t.textAccent} />
@@ -290,6 +321,11 @@ interface Props {
   supportersCount: number;
   onGoTab: (id: string) => void;
   onViewPage: () => void;
+  jurisdictionId?: string | null;
+  placeName?: string | null;
+  releases?: any[];
+  songs?: any[];
+  canEdit?: boolean;
 }
 
 const ArtistHomeTab: React.FC<Props> = (p) => {
@@ -323,15 +359,20 @@ const ArtistHomeTab: React.FC<Props> = (p) => {
           </View>
         </View>
       </ImageBackground>
-      <Standing artistId={p.artistId} latestWin={p.latestWin} onOpenRaces={() => p.onGoTab('races')} />
+      <LatestRelease releases={p.releases || []} songs={p.songs || []} />
+      <LiveStanding artistId={p.artistId} jurisdictionId={p.jurisdictionId} placeName={p.placeName} latestWin={p.latestWin} onOpen={() => p.onGoTab('races')} />
       <Balance earningsSummary={p.earningsSummary} phoneVerified={p.phoneVerified} onVerify={p.onVerifyPhone} onOpenEarnings={() => p.onGoTab('earnings')} />
-      <Supporters artistId={p.artistId} fallbackCount={p.supportersCount} onOpenFans={() => p.onGoTab('fans')} />
+      <Supporters artistId={p.artistId} fallbackCount={p.supportersCount} onOpenFans={() => p.onGoTab('fans')} canMessage={p.canEdit !== false} />
       <LinkBtn label="See your page the way fans do" onPress={p.onViewPage} color={t.textAccent} />
     </View>
   );
 };
 
 const styles = StyleSheet.create({
+  latestItem: { flexDirection: 'row', alignItems: 'center', gap: 12, marginTop: 6 },
+  latestArt: { width: 64, height: 64, borderRadius: 8 },
+  latestTitle: { color: '#fff', fontSize: 16, fontWeight: '800', marginVertical: 1 },
+  reachRow: { flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 8 },
   card: { padding: 16, borderRadius: 20, backgroundColor: 'rgba(255,255,255,0.035)', borderWidth: 1, borderColor: 'rgba(255,255,255,0.07)', gap: 6 },
   cardTitle: { color: '#fff', fontSize: 18, fontWeight: '800', letterSpacing: -0.3 },
   em: { fontStyle: 'italic', fontWeight: '400' },

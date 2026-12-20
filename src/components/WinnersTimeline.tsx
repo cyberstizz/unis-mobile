@@ -1,153 +1,133 @@
-// ============================================================================
-// WinnersTimeline.tsx — mobile port of web `winnersTimeline.jsx`
+// ═══════════════════════════════════════════════════════════════════════════
+//  WinnersTimeline.tsx — mobile port of web winnersTimeline.jsx
+//  (Hall of fame v3, Nov 2026 + Master Craftsmanship, Dec 2026)
 //
-// Vertical timeline of past poll winners for a jurisdiction. Two variants:
-//   • 'embedded' — a section inside JurisdictionScreen; the CTA navigates to
-//                  the full archive
-//   • 'full'     — the standalone WinnersScreen; the CTA reveals more in place
+//  Past poll winners for a jurisdiction. Used by the embedded section on the
+//  jurisdiction screen (variant="embedded"); variant="full" still works for
+//  any caller, but the full archive is now the Charts screen's Winners tab,
+//  which "See the full archive" opens.
 //
-// DATA — the real backend, same call the web uses:
-//   GET /v1/awards/past?type={song|artist}&startDate=&endDate=
-//       &jurisdictionId=&intervalId=
+//    • Songs/Artists and the six periods use the same pill switcher as Charts.
+//    • The latest winner gets a featured plate.
+//    • Earlier winners are a wall of covers: each cover glows with its own
+//      art, its medal pinned on a gold rail above it, ▶ and the award card on
+//      the cover.
+//    • Back-to-back wins get a streak tag ("2 weeks running").
+//    • Quiet periods (NO_ACTIVITY) say so, with a medal in the theme colour.
 //
-// `genreId` is deliberately omitted so a period can return one winner per
-// genre; rows arrive ordered `award_date DESC, votes_count DESC`, so grouping
-// by awardDate and keeping the first row yields that period's overall champion.
-//
-// PLAY TRACKING — this component records NO plays. `components/Player.tsx`
-// owns that via `schedulePlayTracking` (30s gate). The backend applies a
-// 30-minute per-user/per-song cooldown, so a POST fired here at tap time would
-// win that race and silently void the gate, crediting an artist for a track
-// the listener skipped. Tapping play only calls `requestPlay`, which routes
-// through PlayChoiceModal.
-//
-// THEME — every accent derives from `useAuth().theme` via THEME_HEX, matching
-// SongScreen / EarningsScreen / IntervalDatePicker. Nothing is hardcoded blue.
-// ============================================================================
-
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
-import {
-  View,
-  Text,
-  StyleSheet,
-  ScrollView,
-  TouchableOpacity,
-  Image,
-  ImageBackground,
-  ActivityIndicator,
-} from 'react-native';
-import { useNavigation } from '@react-navigation/native';
-import Svg, { Path } from 'react-native-svg';
-
-import { useAuth } from '../context/AuthContext';
+//  DATA — GET /v1/awards/past?type={song|artist}&startDate=&endDate=
+//        &jurisdictionId=&intervalId=  — one winner per genre per period comes
+//  back; the first row per award_date (most votes) is kept.
+// ═══════════════════════════════════════════════════════════════════════════
+import React, { useCallback, useEffect, useState } from 'react';
+import { Image, Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
+import Svg, { Path, Rect } from 'react-native-svg';
 import { usePlayer } from '../context/PlayerContext';
 import axiosInstance from '../services/axiosInstance';
 import { buildUrl } from '../utils/buildUrl';
 import { INTERVAL_IDS } from '../utils/IdMappings';
+import { placeKey } from '../utils/winners';
+import { nameOf as displayName } from '../utils/displayName';
+import { openScreen } from '../navigation/navigationRef';
+import { useUnisTheme, mix, rgba } from '../theme/unisTheme';
+import { SERIF } from './ui/kit';
 
-// ─── Theme — mirrors web `--unis-primary` / ThemePicker / SongScreen ─────────
-const THEME_HEX: Record<string, string> = {
-  blue: '#163387',
-  orange: '#C44B0A',
-  red: '#B51C24',
-  green: '#0F7A3E',
-  purple: '#4A1A8C',
-  yellow: '#C49A0A',
-  dianna: '#5d4703',
-};
-const getThemeHex = (theme?: string): string =>
-  THEME_HEX[theme || 'blue'] || THEME_HEX.blue;
+const PlayIcon: React.FC<{ size?: number }> = ({ size = 12 }) => <Svg width={size} height={size} viewBox="0 0 24 24"><Path d="M8 5.5v13l10.5-6.5z" fill="#fff" /></Svg>;
+const TrophyIcon = () => (
+  <Svg width={12} height={12} viewBox="0 0 24 24" fill="none" stroke="#fff" strokeWidth={2.2} strokeLinecap="round" strokeLinejoin="round"><Path d="M8 21h8M12 17v4M7 4h10v5a5 5 0 0 1-10 0zM17 6h3a3 3 0 0 1-3 3M7 6H4a3 3 0 0 0 3 3" /></Svg>
+);
+const CardIcon: React.FC<{ size?: number }> = ({ size = 15 }) => (
+  <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="#fff" strokeWidth={2} strokeLinejoin="round"><Rect x={4} y={3} width={16} height={18} rx={2} /><Path d="M8 8h8M8 12h8M8 16h5" /></Svg>
+);
 
-const hexToRgba = (hex: string, alpha: number): string => {
-  const h = hex.replace('#', '');
-  const full = h.length === 3 ? h.split('').map((c) => c + c).join('') : h;
-  const n = parseInt(full, 16);
-  return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${alpha})`;
-};
+export type IntervalValue = 'day' | 'week' | 'month' | 'quarter' | 'midterm' | 'year';
+export type CategoryValue = 'song' | 'artist';
 
-// Lighten toward white — the RN stand-in for `--unis-primary-2`.
-const lighten = (hex: string, amount = 0.25): string => {
-  const h = hex.replace('#', '');
-  const full = h.length === 3 ? h.split('').map((c) => c + c).join('') : h;
-  const n = parseInt(full, 16);
-  const mix = (c: number) => Math.round(c + (255 - c) * amount);
-  return `rgb(${mix((n >> 16) & 255)}, ${mix((n >> 8) & 255)}, ${mix(n & 255)})`;
-};
-
-const INK = '#ffffff';
-const INK_2 = 'rgba(255,255,255,0.72)';
-const INK_3 = 'rgba(255,255,255,0.5)';
-const INK_4 = 'rgba(255,255,255,0.32)';
-const PANEL = 'rgba(255,255,255,0.045)';
-const ETCH = 'rgba(255,255,255,0.08)';
-
-// ─── Filters ────────────────────────────────────────────────────────────────
-const INTERVALS = [
-  { value: 'day', label: 'Day' },
-  { value: 'week', label: 'Week' },
-  { value: 'month', label: 'Month' },
-  { value: 'quarter', label: 'Quarter' },
-  { value: 'midterm', label: 'Midterm' },
-  { value: 'year', label: 'Year' },
-] as const;
-
-const CATEGORIES = [
-  { value: 'song', label: 'Song' },
-  { value: 'artist', label: 'Artist' },
-] as const;
-
-type IntervalValue = (typeof INTERVALS)[number]['value'];
-type CategoryValue = (typeof CATEGORIES)[number]['value'];
-
-// UI value → IdMappings key
-const INTERVAL_KEY: Record<IntervalValue, string> = {
-  day: 'daily',
-  week: 'weekly',
-  month: 'monthly',
-  quarter: 'quarterly',
-  midterm: 'midterm',
-  year: 'annual',
-};
-
-const INTERVAL_STEP_DAYS: Record<IntervalValue, number> = {
-  day: 1,
-  week: 7,
-  month: 30,
-  quarter: 91,
-  midterm: 182,
-  year: 365,
-};
-
-// How many periods back one fetch covers. Award rows are one per period, so
-// this stays small even at the widest window.
-const FETCH_PERIODS: Record<IntervalValue, number> = {
-  day: 45,
-  week: 52,
-  month: 24,
-  quarter: 12,
-  midterm: 8,
-  year: 6,
-};
+const INTERVALS: { value: IntervalValue; label: string; short: string; name: string; adj: string; noun: string; nouns: string }[] = [
+  { value: 'day', label: 'Day', short: 'DAY', name: 'Day', adj: 'daily', noun: 'day', nouns: 'days' },
+  { value: 'week', label: 'Week', short: 'WK', name: 'Week', adj: 'weekly', noun: 'week', nouns: 'weeks' },
+  { value: 'month', label: 'Month', short: 'MO', name: 'Month', adj: 'monthly', noun: 'month', nouns: 'months' },
+  { value: 'quarter', label: 'Quarter', short: 'QTR', name: 'Quarter', adj: 'quarterly', noun: 'quarter', nouns: 'quarters' },
+  { value: 'midterm', label: 'Half', short: 'MID', name: 'Midterm', adj: 'half-year', noun: 'half-year', nouns: 'half-years' },
+  { value: 'year', label: 'Year', short: 'YR', name: 'Year', adj: 'yearly', noun: 'year', nouns: 'years' },
+];
+const CATEGORIES: { value: CategoryValue; label: string }[] = [{ value: 'song', label: 'Songs' }, { value: 'artist', label: 'Artists' }];
+const INTERVAL_KEY: Record<IntervalValue, string> = { day: 'daily', week: 'weekly', month: 'monthly', quarter: 'quarterly', midterm: 'midterm', year: 'annual' };
+const INTERVAL_STEP_DAYS: Record<IntervalValue, number> = { day: 1, week: 7, month: 30, quarter: 91, midterm: 182, year: 365 };
+const FETCH_PERIODS: Record<IntervalValue, number> = { day: 45, week: 52, month: 24, quarter: 12, midterm: 8, year: 6 };
+const FALLBACK_SONG = require('../../assets/randomrapper.jpeg');
 
 const isoDate = (d: Date) => d.toISOString().slice(0, 10);
+const THIS_YEAR = `, ${new Date().getFullYear()}`;
+const shortPeriod = (label: string) => (label.endsWith(THIS_YEAR) ? label.slice(0, -THIS_YEAR.length) : label);
+const fmt = (n: any) => (Number(n) || 0).toLocaleString('en-US');
 
-// ─── Types ──────────────────────────────────────────────────────────────────
+const formatPeriodLabel = (interval: IntervalValue, endDate: Date): string => {
+  switch (interval) {
+    case 'day': return endDate.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+    case 'week': {
+      const start = new Date(endDate);
+      start.setDate(start.getDate() - 6);
+      const sm = start.toLocaleDateString('en-US', { month: 'short' });
+      const em = endDate.toLocaleDateString('en-US', { month: 'short' });
+      const y = endDate.getFullYear();
+      return sm === em ? `${sm} ${start.getDate()} – ${endDate.getDate()}, ${y}` : `${sm} ${start.getDate()} – ${em} ${endDate.getDate()}, ${y}`;
+    }
+    case 'month': return endDate.toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+    case 'quarter': return `Q${Math.floor(endDate.getMonth() / 3) + 1} ${endDate.getFullYear()}`;
+    case 'midterm': return `${endDate.getMonth() < 6 ? 'H1' : 'H2'} ${endDate.getFullYear()}`;
+    case 'year': return String(endDate.getFullYear());
+    default: return '';
+  }
+};
+
 export interface TimelineEntry {
   id: string;
   periodLabel: string;
-  type: 'song' | 'artist';
+  type: CategoryValue;
   votesCount: number;
-  winner: {
-    id: string;
-    title?: string;
-    name?: string;
-    artist?: string;
-    artistId?: string;
-    artwork?: string | null;
-    photo?: string | null;
-    fileUrl?: string | null;
-  };
+  totalPoints: number;
+  genre: string;
+  quiet: boolean;
+  streak?: number;
+  winner: { id: string; title?: string; artist?: string; artistId?: string; artwork?: string | null; fileUrl?: string | null; name?: string; photo?: string | null };
 }
+
+const normalizeAward = (award: any, interval: IntervalValue): TimelineEntry | null => {
+  const base = {
+    id: award.awardId,
+    periodLabel: formatPeriodLabel(interval, new Date(`${award.awardDate}T00:00:00`)),
+    type: award.targetType,
+    votesCount: award.votesCount || 0,
+    totalPoints: award.totalPoints || 0,
+    genre: award.genre?.name || '',
+    quiet: award.determinationMethod === 'NO_ACTIVITY',
+  };
+  if (award.targetType === 'song') {
+    if (!award.song) return null;
+    return { ...base, winner: { id: award.song.songId, title: award.song.title, artist: displayName(award.song.artist) || 'Unknown', artistId: award.song.artist?.userId, artwork: buildUrl(award.song.artworkUrl) || null, fileUrl: buildUrl(award.song.fileUrl) } };
+  }
+  if (!award.user) return null;
+  return { ...base, winner: { id: award.user.userId, name: displayName(award.user) || award.user.username, photo: buildUrl(award.user.photoUrl) || null } };
+};
+
+const withStreaks = (entries: TimelineEntry[]) => {
+  const runs = new Array(entries.length).fill(1);
+  for (let i = entries.length - 2; i >= 0; i -= 1) if (entries[i].winner.id === entries[i + 1].winner.id) runs[i] = runs[i + 1] + 1;
+  return entries.map((e, i) => ({ ...e, streak: runs[i] > 1 && (i === 0 || entries[i - 1].winner.id !== e.winner.id) ? runs[i] : 0 }));
+};
+const statLine = (e: TimelineEntry) => (e.votesCount > 0 ? `${fmt(e.votesCount)} vote${e.votesCount === 1 ? '' : 's'}` : e.quiet ? 'No votes, plays or likes' : 'Won on plays & likes');
+const shortStat = (e: TimelineEntry) => (e.votesCount > 0 ? `${fmt(e.votesCount)} vote${e.votesCount === 1 ? '' : 's'}` : e.quiet ? 'No activity' : 'Plays & likes');
+
+const Medal: React.FC<{ entry: TimelineEntry; short: string; small?: boolean }> = ({ entry, short, small }) => {
+  const t = useUnisTheme();
+  const bg = entry.quiet ? rgba(t.primary, 0.4) : entry.type === 'song' ? '#d8a93b' : t.primary;
+  return (
+    <View style={[styles.medal, small && styles.medalSm, { backgroundColor: bg }]}>
+      <Text style={[styles.medalText, small && { fontSize: 8.5 }, entry.type === 'song' && !entry.quiet && { color: '#1c1404' }]}>{short}</Text>
+    </View>
+  );
+};
 
 interface Props {
   jurisdiction?: string;
@@ -160,217 +140,33 @@ interface Props {
   showHeader?: boolean;
 }
 
-// award_date marks the END of the awarded period.
-const formatPeriodLabel = (interval: IntervalValue, endDate: Date): string => {
-  switch (interval) {
-    case 'day':
-      return endDate.toLocaleDateString('en-US', {
-        month: 'short',
-        day: 'numeric',
-        year: 'numeric',
-      });
-    case 'week': {
-      const start = new Date(endDate);
-      start.setDate(start.getDate() - 6);
-      const startMonth = start.toLocaleDateString('en-US', { month: 'short' });
-      const endMonth = endDate.toLocaleDateString('en-US', { month: 'short' });
-      const year = endDate.getFullYear();
-      if (startMonth === endMonth) {
-        return `${startMonth} ${start.getDate()} – ${endDate.getDate()}, ${year}`;
-      }
-      return `${startMonth} ${start.getDate()} – ${endMonth} ${endDate.getDate()}, ${year}`;
-    }
-    case 'month':
-      return endDate.toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
-    case 'quarter':
-      return `Q${Math.floor(endDate.getMonth() / 3) + 1} ${endDate.getFullYear()}`;
-    case 'midterm':
-      return `${endDate.getMonth() < 6 ? 'H1' : 'H2'} ${endDate.getFullYear()}`;
-    case 'year':
-      return String(endDate.getFullYear());
-    default:
-      return '';
-  }
-};
-
-// Award entity → card shape. Returns null when the target was deleted.
-const normalizeAward = (
-  award: any,
-  interval: IntervalValue
-): TimelineEntry | null => {
-  const base = {
-    id: award.awardId,
-    periodLabel: formatPeriodLabel(interval, new Date(`${award.awardDate}T00:00:00`)),
-    votesCount: award.votesCount || 0,
-  };
-
-  if (award.targetType === 'song') {
-    if (!award.song) return null;
-    return {
-      ...base,
-      type: 'song',
-      winner: {
-        id: award.song.songId,
-        title: award.song.title,
-        artist: award.song.artist?.username || 'Unknown',
-        artistId: award.song.artist?.userId,
-        artwork: buildUrl(award.song.artworkUrl),
-        fileUrl: buildUrl(award.song.fileUrl),
-      },
-    };
-  }
-
-  if (!award.user) return null;
-  return {
-    ...base,
-    type: 'artist',
-    winner: {
-      id: award.user.userId,
-      name: award.user.username,
-      photo: buildUrl(award.user.photoUrl),
-    },
-  };
-};
-
-const PlayIcon = ({ size = 12 }: { size?: number }) => (
-  <Svg width={size} height={size} viewBox="0 0 24 24" fill="#FFFFFF">
-    <Path d="M8 5v14l11-7z" />
-  </Svg>
-);
-
-const TrophyIcon = ({ size = 11, color }: { size?: number; color: string }) => (
-  <Svg width={size} height={size} viewBox="0 0 24 24" fill={color}>
-    <Path d="M5 4h14v3a5 5 0 0 1-5 5h-.05a4 4 0 0 1-3.9 0H10a5 5 0 0 1-5-5V4zm-2 0v3a7 7 0 0 0 6 6.93V16H7v2h10v-2h-2v-2.07A7 7 0 0 0 21 7V4h-2V2H5v2H3z" />
-  </Svg>
-);
-
-// ─── Winner card ────────────────────────────────────────────────────────────
-const WinnerCard: React.FC<{
-  entry: TimelineEntry;
-  accent: string;
-  accentLight: string;
-  onPress: () => void;
-  onPlay: () => void;
-}> = ({ entry, accent, accentLight, onPress, onPlay }) => {
-  const isSong = entry.type === 'song';
-  const art = isSong ? entry.winner.artwork : entry.winner.photo;
-  const label = isSong ? entry.winner.title : entry.winner.name;
-
-  return (
-    <TouchableOpacity
-      style={styles.card}
-      onPress={onPress}
-      activeOpacity={0.85}
-      accessibilityRole="button"
-      accessibilityLabel={`View ${label}`}
-    >
-      {/* Ambient glow — the winner's own artwork, blurred behind the card.
-          Same treatment as the Milestones winner plate. */}
-      {!!art && (
-        <ImageBackground
-          source={{ uri: art }}
-          style={StyleSheet.absoluteFill}
-          imageStyle={styles.cardGlow}
-          blurRadius={40}
-        />
-      )}
-
-      <View style={styles.cardInner}>
-        <View style={styles.cardArtWrap}>
-          {art ? (
-            <Image source={{ uri: art }} style={styles.cardArt} />
-          ) : (
-            <View style={[styles.cardArt, styles.cardArtEmpty]} />
-          )}
-
-          {isSong && !!entry.winner.fileUrl && (
-            <TouchableOpacity
-              style={[styles.cardPlay, { backgroundColor: accent }]}
-              onPress={onPlay}
-              accessibilityRole="button"
-              accessibilityLabel={`Play ${entry.winner.title}`}
-              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-            >
-              <PlayIcon size={12} />
-            </TouchableOpacity>
-          )}
-        </View>
-
-        <View style={styles.cardBody}>
-          <Text style={styles.cardTitle} numberOfLines={1}>
-            {label}
-          </Text>
-
-          {isSong && (
-            <Text style={styles.cardMeta} numberOfLines={1}>
-              {entry.winner.artist}
-            </Text>
-          )}
-
-          <View style={styles.cardStat}>
-            <TrophyIcon size={11} color={accentLight} />
-            <Text style={[styles.cardStatText, { color: accentLight }]}>
-              {entry.votesCount > 0
-                ? `${entry.votesCount.toLocaleString()} vote${entry.votesCount === 1 ? '' : 's'}`
-                : 'Won on engagement'}
-            </Text>
-          </View>
-        </View>
-      </View>
-    </TouchableOpacity>
-  );
-};
-
-// ─── Main ───────────────────────────────────────────────────────────────────
 const WinnersTimeline: React.FC<Props> = ({
-  jurisdiction = 'Downtown Harlem',
-  jurisdictionId = null,
-  initialInterval = 'week',
-  initialCategory = 'song',
-  variant = 'embedded',
-  initialCount = 5,
-  pageSize = 5,
-  showHeader = true,
+  jurisdiction = 'Downtown Harlem', jurisdictionId = null, initialInterval = 'week', initialCategory = 'song',
+  variant = 'embedded', initialCount = 5, pageSize = 5, showHeader = true,
 }) => {
-  const navigation = useNavigation<any>();
-  const { theme } = useAuth();
+  const t = useUnisTheme();
+  const { width } = useWindowDimensions();
   const { requestPlay } = usePlayer();
-
-  const accent = getThemeHex(theme);
-  const accentLight = useMemo(() => lighten(accent, 0.3), [accent]);
-
   const [activeInterval, setActiveInterval] = useState<IntervalValue>(initialInterval);
   const [activeCategory, setActiveCategory] = useState<CategoryValue>(initialCategory);
   const [visibleCount, setVisibleCount] = useState(initialCount);
-
   const [jurId, setJurId] = useState<string | null>(jurisdictionId);
   const [entries, setEntries] = useState<TimelineEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
+  const interval = INTERVALS.find((i) => i.value === activeInterval) || INTERVALS[1];
+  const isSongs = activeCategory === 'song';
 
-  // ── Resolve the jurisdiction UUID (skipped when the parent supplies it) ──
   useEffect(() => {
-    if (jurisdictionId) {
-      setJurId(jurisdictionId);
-      return;
-    }
-
+    if (jurisdictionId) { setJurId(jurisdictionId); return undefined; }
     let active = true;
-
-    axiosInstance
-      .get(`/v1/jurisdictions/byName/${encodeURIComponent(jurisdiction)}`)
+    axiosInstance.get(`/v1/jurisdictions/byName/${encodeURIComponent(jurisdiction)}`)
       .then((res) => {
         if (!active) return;
-        const body = res.data;
-        const first = Array.isArray(body) ? body[0] : body;
-        if (first?.jurisdictionId) {
-          setJurId(first.jurisdictionId);
-        } else {
-          console.warn(`[WinnersTimeline] no jurisdiction named ${jurisdiction}`);
-          setError(`Couldn't find ${jurisdiction}.`);
-          setLoading(false);
-        }
+        const first = Array.isArray(res.data) ? res.data[0] : res.data;
+        if (first?.jurisdictionId) setJurId(first.jurisdictionId);
+        else { setError(`Couldn't find ${jurisdiction}.`); setLoading(false); }
       })
       .catch((err) => {
         if (!active) return;
@@ -378,57 +174,26 @@ const WinnersTimeline: React.FC<Props> = ({
         setError('Couldn’t load past winners. Check your connection and try again.');
         setLoading(false);
       });
-
-    return () => {
-      active = false;
-    };
+    return () => { active = false; };
   }, [jurisdiction, jurisdictionId]);
 
-  // ── Fetch the archive window ──
   useEffect(() => {
-    if (!jurId) return;
-
+    if (!jurId) return undefined;
     let active = true;
-
-    const fetchWinners = async () => {
+    (async () => {
       setLoading(true);
       setError(null);
-
       const end = new Date();
       const start = new Date(end);
-      start.setDate(
-        start.getDate() -
-          FETCH_PERIODS[activeInterval] * INTERVAL_STEP_DAYS[activeInterval]
-      );
-
+      start.setDate(start.getDate() - FETCH_PERIODS[activeInterval] * INTERVAL_STEP_DAYS[activeInterval]);
       const intervalId = INTERVAL_IDS[INTERVAL_KEY[activeInterval]];
-
       try {
-        const res = await axiosInstance.get(
-          `/v1/awards/past?type=${activeCategory}` +
-            `&startDate=${isoDate(start)}&endDate=${isoDate(end)}` +
-            `&jurisdictionId=${jurId}&intervalId=${intervalId}`
-        );
-
+        const res = await axiosInstance.get(`/v1/awards/past?type=${activeCategory}&startDate=${isoDate(start)}&endDate=${isoDate(end)}&jurisdictionId=${jurId}&intervalId=${intervalId}`);
         if (!active) return;
-
-        // One row per genre per period comes back; keep the top-voted row per
-        // award_date (the backend already orders votes DESC within a date).
         const byDate = new Map<string, any>();
-        (res.data || []).forEach((award: any) => {
-          if (!byDate.has(award.awardDate)) byDate.set(award.awardDate, award);
-        });
-
-        const normalized = [...byDate.values()]
-          .map((a) => normalizeAward(a, activeInterval))
-          .filter((e): e is TimelineEntry => e !== null);
-
-        console.log(
-          `[WinnersTimeline] loaded ${normalized.length} ${activeCategory} winner(s) ` +
-            `for ${activeInterval} in ${jurisdiction}`
-        );
-
-        setEntries(normalized);
+        (res.data || []).forEach((a: any) => { if (!byDate.has(a.awardDate)) byDate.set(a.awardDate, a); });
+        const normalized = [...byDate.values()].map((a) => normalizeAward(a, activeInterval)).filter((e): e is TimelineEntry => e !== null);
+        setEntries(withStreaks(normalized));
       } catch (err: any) {
         if (!active) return;
         console.error('[WinnersTimeline] awards fetch failed:', err?.message || err);
@@ -437,303 +202,179 @@ const WinnersTimeline: React.FC<Props> = ({
       } finally {
         if (active) setLoading(false);
       }
-    };
+    })();
+    return () => { active = false; };
+  }, [jurId, activeInterval, activeCategory, retryNonce]);
 
-    fetchWinners();
-
-    return () => {
-      active = false;
-    };
-  }, [jurId, activeInterval, activeCategory, retryNonce, jurisdiction]);
-
-  const visibleWinners = entries.slice(0, visibleCount);
+  const visible = entries.slice(0, visibleCount);
+  const [latest, ...earlier] = visible;
   const hasMore = visibleCount < entries.length;
 
-  const handleNavigate = (entry: TimelineEntry) => {
-    if (entry.type === 'song') {
-      navigation.navigate('Song', { songId: entry.winner.id });
-    } else {
-      navigation.navigate('Artist', { artistId: entry.winner.id });
-    }
+  const handleNavigate = (e: TimelineEntry) => openScreen(e.type === 'song' ? 'Song' : 'Artist', e.type === 'song' ? { songId: e.winner.id } : { artistId: e.winner.id });
+  const handlePlay = useCallback((e: TimelineEntry) => {
+    if (e.type !== 'song' || !e.winner.fileUrl) return;
+    requestPlay({ type: 'song', id: e.winner.id, songId: e.winner.id, url: e.winner.fileUrl, fileUrl: e.winner.fileUrl, title: e.winner.title, artist: e.winner.artist, artistId: e.winner.artistId, artwork: e.winner.artwork, artworkUrl: e.winner.artwork } as any);
+  }, [requestPlay]);
+  const openArchive = () => openScreen('Charts', { tab: 'winners', place: placeKey(jurisdiction) || undefined, period: INTERVAL_KEY[activeInterval], type: activeCategory });
+  const handleLoadMore = () => (variant === 'embedded' ? openArchive() : setVisibleCount((c) => Math.min(c + pageSize, entries.length)));
+  const nameOf = (e: TimelineEntry) => (e.type === 'song' ? e.winner.title : e.winner.name) || '';
+  const artOf = (e: TimelineEntry) => (e.type === 'song' ? e.winner.artwork : e.winner.photo);
+  const artSource = (e: TimelineEntry) => (artOf(e) ? { uri: artOf(e) as string } : FALLBACK_SONG);
+  const awardName = `${isSongs ? 'Song' : 'Artist'} of the ${interval.name}`;
+  const streakText = (n: number) => `${n} ${n === 1 ? interval.noun : interval.nouns} running`;
+  const tileW = (width - 32 - 12) / 2;
+
+  const seg = (options: { value: string; label: string }[], value: string, onChange: (v: any) => void, label: string, scroll = false) => {
+    const inner = options.map((o) => (
+      <Pressable key={o.value} onPress={() => onChange(o.value)} style={[styles.segBtn, o.value === value && styles.segOn]} accessibilityState={{ selected: o.value === value }}>
+        <Text style={[styles.segText, o.value === value && { color: '#07090f' }]}>{o.label}</Text>
+      </Pressable>
+    ));
+    return scroll
+      ? <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.seg} accessibilityLabel={label}>{inner}</ScrollView>
+      : <View style={[styles.seg, { alignSelf: 'flex-start' }]} accessibilityLabel={label}>{inner}</View>;
   };
-
-  // Only REQUESTS playback — Player.tsx records the play after its 30s gate.
-  const handlePlay = useCallback(
-    (entry: TimelineEntry) => {
-      if (entry.type !== 'song' || !entry.winner.fileUrl) return;
-
-      requestPlay({
-        id: entry.winner.id,
-        songId: entry.winner.id,
-        title: entry.winner.title || '',
-        artist: entry.winner.artist,
-        url: entry.winner.fileUrl,
-        fileUrl: entry.winner.fileUrl,
-        artwork: entry.winner.artwork || undefined,
-        artworkUrl: entry.winner.artwork || undefined,
-        jurisdiction,
-      });
-    },
-    [requestPlay, jurisdiction]
-  );
-
-  const handleLoadMore = () => {
-    if (variant === 'embedded') {
-      navigation.navigate('Winners', {
-        jurisdiction,
-        jurisdictionId: jurId,
-        interval: activeInterval,
-        category: activeCategory,
-      });
-    } else {
-      setVisibleCount((c) => Math.min(c + pageSize, entries.length));
-    }
-  };
-
-  const handleIntervalChange = (value: IntervalValue) => {
-    setActiveInterval(value);
-    setVisibleCount(initialCount);
-  };
-
-  const handleCategoryChange = (value: CategoryValue) => {
-    setActiveCategory(value);
-    setVisibleCount(initialCount);
-  };
-
-  const renderPills = <T extends string>(
-    label: string,
-    options: readonly { value: T; label: string }[],
-    active: T,
-    onChange: (v: T) => void
-  ) => (
-    <View style={styles.filterGroup}>
-      <Text style={styles.filterLabel}>{label.toUpperCase()}</Text>
-      <ScrollView
-        horizontal
-        showsHorizontalScrollIndicator={false}
-        contentContainerStyle={styles.pillRow}
-      >
-        {options.map((opt) => {
-          const isActive = active === opt.value;
-          return (
-            <TouchableOpacity
-              key={opt.value}
-              style={[
-                styles.pill,
-                isActive && {
-                  backgroundColor: hexToRgba(accent, 0.28),
-                  borderColor: hexToRgba(accent, 0.6),
-                },
-              ]}
-              onPress={() => onChange(opt.value)}
-              accessibilityRole="button"
-              accessibilityState={{ selected: isActive }}
-              accessibilityLabel={`${label}: ${opt.label}`}
-            >
-              <Text style={[styles.pillText, isActive && { color: accentLight }]}>
-                {opt.label}
-              </Text>
-            </TouchableOpacity>
-          );
-        })}
-      </ScrollView>
-    </View>
-  );
 
   return (
-    <View style={styles.wrap}>
+    <View>
       {showHeader && (
-        <View style={styles.header}>
-          <View style={styles.eyebrowRow}>
-            <View style={[styles.eyebrowDot, { backgroundColor: accentLight }]} />
-            <Text style={styles.eyebrow}>HALL OF FAME</Text>
-          </View>
-          <Text style={styles.title}>
-            Past <Text style={[styles.titleAccent, { color: accentLight }]}>winners</Text>
-          </Text>
+        <View style={{ marginBottom: 12 }}>
+          <Text style={styles.title}>Hall of <Text style={styles.em}>fame</Text></Text>
           <Text style={styles.subtitle}>
-            {variant === 'embedded'
-              ? `Every track and artist ${jurisdiction} has crowned.`
-              : `The complete record of who ${jurisdiction} has voted for, across every interval since Unis began.`}
+            {variant === 'embedded' ? `Every song and artist ${jurisdiction} has crowned.` : `The complete record of who ${jurisdiction} has voted for, across every period since Unis began.`}
           </Text>
         </View>
       )}
-
-      <View style={styles.filters}>
-        {renderPills('Interval', INTERVALS, activeInterval, handleIntervalChange)}
-        {renderPills('Category', CATEGORIES, activeCategory, handleCategoryChange)}
+      <View style={{ gap: 8, marginBottom: 14 }}>
+        {seg(CATEGORIES, activeCategory, (v) => { setActiveCategory(v); setVisibleCount(initialCount); }, 'Show')}
+        {seg(INTERVALS, activeInterval, (v) => { setActiveInterval(v); setVisibleCount(initialCount); }, 'Period', true)}
       </View>
 
       {loading ? (
-        <View style={styles.stateBox} accessibilityLabel="Loading past winners">
-          <ActivityIndicator color={accentLight} />
+        <View accessibilityLabel="Loading past winners" style={{ gap: 12 }}>
+          <View style={[styles.sk, { height: 150 }]} />
+          <View style={{ flexDirection: 'row', gap: 12 }}>{[0, 1].map((i) => <View key={i} style={[styles.sk, { flex: 1, height: tileW + 40 }]} />)}</View>
         </View>
       ) : error ? (
-        <View style={styles.errorBox} accessibilityRole="alert">
-          <Text style={styles.errorText}>{error}</Text>
-          <TouchableOpacity
-            style={[styles.retry, { borderColor: hexToRgba(accent, 0.6) }]}
-            onPress={() => setRetryNonce((n) => n + 1)}
-            accessibilityRole="button"
-            accessibilityLabel="Retry"
-          >
-            <Text style={styles.retryText}>RETRY</Text>
-          </TouchableOpacity>
+        <View style={styles.error}>
+          <Text style={styles.muted}>{error}</Text>
+          <Pressable onPress={() => setRetryNonce((n) => n + 1)} style={styles.pill}><Text style={styles.pillText}>Retry</Text></Pressable>
         </View>
-      ) : visibleWinners.length === 0 ? (
-        <Text style={styles.empty}>
-          No winners on record for this interval yet. The next poll crowns the first.
-        </Text>
+      ) : !latest ? (
+        <View style={styles.error}>
+          <Text style={styles.emptyB}>No {interval.adj} winners yet</Text>
+          <Text style={styles.muted}>When this {interval.noun} closes in {jurisdiction}, its #1 lands here.</Text>
+        </View>
       ) : (
-        <View style={styles.timeline}>
-          {visibleWinners.map((entry, idx) => {
-            const isLast = idx === visibleWinners.length - 1 && !hasMore;
-            return (
-              <View key={entry.id} style={styles.entry}>
-                <View style={styles.gutter}>
-                  <View
-                    style={[
-                      styles.dot,
-                      { borderColor: accentLight, backgroundColor: '#07090f' },
-                    ]}
-                  />
-                  {!isLast && <View style={styles.rail} />}
+        <>
+          <View style={styles.latest}>
+            <Image source={artSource(latest)} blurRadius={40} style={[StyleSheet.absoluteFill, { opacity: 0.4 }]} />
+            <View style={{ flexDirection: 'row', gap: 14, alignItems: 'center' }}>
+              <Pressable onPress={() => handleNavigate(latest)}>
+                <Image source={artSource(latest)} style={[styles.latestArt, latest.type === 'artist' && { borderRadius: 50 }]} />
+              </Pressable>
+              <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+                <View style={styles.kicker}>
+                  <Medal entry={latest} short={interval.short} small />
+                  <Text style={styles.kickerText} numberOfLines={1}><Text style={styles.b}>{awardName}</Text> · {latest.periodLabel}</Text>
                 </View>
-
-                <View style={styles.entryContent}>
-                  <Text style={styles.period}>{entry.periodLabel.toUpperCase()}</Text>
-                  <WinnerCard
-                    entry={entry}
-                    accent={accent}
-                    accentLight={accentLight}
-                    onPress={() => handleNavigate(entry)}
-                    onPlay={() => handlePlay(entry)}
-                  />
-                </View>
+                <Text style={styles.latestTitle} numberOfLines={2} onPress={() => handleNavigate(latest)}>{nameOf(latest)}</Text>
+                {latest.type === 'song' && <Text style={styles.latestArtist} numberOfLines={1}>{latest.winner.artist}</Text>}
               </View>
-            );
-          })}
-        </View>
+            </View>
+            <View style={styles.tags}>
+              {latest.quiet ? <View style={styles.tag}><Text style={styles.tagText}>Quiet {interval.noun} · decided on score</Text></View> : (
+                <View style={[styles.tag, latest.votesCount > 0 && { backgroundColor: rgba('#d8a93b', 0.3) }]}>{latest.votesCount > 0 && <TrophyIcon />}<Text style={styles.tagText}>{statLine(latest)}</Text></View>
+              )}
+              {latest.totalPoints > 0 && <View style={styles.tag}><Text style={styles.tagText}>{fmt(latest.totalPoints)} pts</Text></View>}
+              {!!latest.genre && <View style={styles.tag}><Text style={styles.tagText}>{latest.genre}</Text></View>}
+              {(latest.streak || 0) > 1 && <View style={[styles.tag, { backgroundColor: rgba(t.primary, 0.5) }]}><Text style={styles.tagText}>{streakText(latest.streak || 0)}</Text></View>}
+            </View>
+            <View style={{ flexDirection: 'row', gap: 10 }}>
+              {latest.type === 'song' && !!latest.winner.fileUrl && (
+                <Pressable onPress={() => handlePlay(latest)} style={[styles.play, { backgroundColor: t.primary }]} accessibilityLabel={`Play ${latest.winner.title}`}><PlayIcon size={18} /></Pressable>
+              )}
+              {!!latest.id && (
+                <Pressable onPress={() => openScreen('Award', { awardId: latest.id })} style={styles.pill} accessibilityLabel={`View award card for ${nameOf(latest)}, ${latest.periodLabel}`}>
+                  <CardIcon /><Text style={styles.pillText}>Award card</Text>
+                </Pressable>
+              )}
+            </View>
+          </View>
+
+          {earlier.length > 0 && (
+            <View style={styles.wall} accessibilityLabel={`Earlier ${interval.adj} winners`}>
+              {earlier.map((entry) => (
+                <View key={entry.id} style={[{ width: tileW }, entry.quiet && { opacity: 0.8 }]}>
+                  <View style={styles.rail}><Medal entry={entry} short={interval.short} /></View>
+                  <View style={[styles.cover, { width: tileW, height: tileW }, entry.type === 'artist' && { borderRadius: tileW / 2 }]}>
+                    <Pressable onPress={() => handleNavigate(entry)} style={StyleSheet.absoluteFill} accessibilityLabel={`${nameOf(entry)}, ${awardName}, ${entry.periodLabel}`}>
+                      <Image source={artSource(entry)} style={StyleSheet.absoluteFill} />
+                    </Pressable>
+                    {entry.type === 'song' && !!entry.winner.fileUrl && (
+                      <Pressable onPress={() => handlePlay(entry)} style={[styles.tilePlay, { backgroundColor: rgba(t.primary, 0.9) }]} accessibilityLabel={`Play ${entry.winner.title}`}><PlayIcon size={15} /></Pressable>
+                    )}
+                    {!!entry.id && (
+                      <Pressable onPress={() => openScreen('Award', { awardId: entry.id })} style={styles.tileCard} accessibilityLabel={`View award card for ${nameOf(entry)}, ${entry.periodLabel}`}><CardIcon size={14} /></Pressable>
+                    )}
+                    {(entry.streak || 0) > 1 && <View style={[styles.ribbon, { backgroundColor: t.primary }]}><Text style={styles.ribbonText}>{streakText(entry.streak || 0)}</Text></View>}
+                  </View>
+                  <Text style={styles.tileDate}>{shortPeriod(entry.periodLabel)}</Text>
+                  <Text style={styles.tileTitle} numberOfLines={1} onPress={() => handleNavigate(entry)}>{nameOf(entry)}</Text>
+                  <Text style={styles.tileSub} numberOfLines={1}>{[entry.type === 'song' ? entry.winner.artist : null, entry.quiet ? `Quiet ${interval.noun}` : shortStat(entry)].filter(Boolean).join(' · ')}</Text>
+                </View>
+              ))}
+            </View>
+          )}
+        </>
       )}
 
-      {!loading &&
-        !error &&
-        (variant === 'embedded' ? entries.length > 0 : hasMore) && (
-          <TouchableOpacity
-            style={[styles.loadMore, { borderColor: hexToRgba(accent, 0.55) }]}
-            onPress={handleLoadMore}
-            accessibilityRole="button"
-          >
-            <Text style={[styles.loadMoreText, { color: accentLight }]}>
-              {variant === 'embedded' ? 'SEE FULL ARCHIVE' : 'LOAD MORE WINNERS'}
-            </Text>
-          </TouchableOpacity>
-        )}
+      {!loading && !error && (variant === 'embedded' ? entries.length > 0 : hasMore) && (
+        <Pressable onPress={handleLoadMore} style={styles.more}><Text style={styles.pillText}>{variant === 'embedded' ? 'See the full archive' : 'Load more winners'}</Text></Pressable>
+      )}
     </View>
   );
 };
 
-const styles = StyleSheet.create({
-  wrap: { width: '100%' },
-
-  header: { marginBottom: 22 },
-  eyebrowRow: { flexDirection: 'row', alignItems: 'center', gap: 7 },
-  eyebrowDot: { width: 6, height: 6, borderRadius: 3 },
-  eyebrow: { color: INK_3, fontSize: 11, fontWeight: '800', letterSpacing: 2 },
-  title: { marginTop: 10, color: INK, fontSize: 32, fontWeight: '900', letterSpacing: -1.2 },
-  titleAccent: { fontStyle: 'italic', fontWeight: '400' },
-  subtitle: { marginTop: 12, color: INK_2, fontSize: 14, lineHeight: 21 },
-
-  filters: {
-    padding: 14,
-    borderRadius: 18,
-    borderWidth: 1,
-    borderColor: ETCH,
-    backgroundColor: PANEL,
-    marginBottom: 22,
-    gap: 14,
-  },
-  filterGroup: { gap: 8 },
-  filterLabel: { color: INK_4, fontSize: 10, fontWeight: '800', letterSpacing: 1.6 },
-  pillRow: { flexDirection: 'row', gap: 8, paddingRight: 8 },
-  pill: {
-    minHeight: 34,
-    paddingHorizontal: 16,
-    justifyContent: 'center',
-    borderRadius: 999,
-    borderWidth: 1,
-    borderColor: ETCH,
-    backgroundColor: 'rgba(255,255,255,0.03)',
-  },
-  pillText: { color: INK_2, fontSize: 13, fontWeight: '700' },
-
-  timeline: { paddingLeft: 2 },
-  entry: { flexDirection: 'row', gap: 14 },
-  gutter: { width: 18, alignItems: 'center' },
-  dot: { width: 13, height: 13, borderRadius: 999, borderWidth: 2.5, marginTop: 4 },
-  rail: { flex: 1, width: 1.5, backgroundColor: ETCH, marginVertical: 4 },
-  entryContent: { flex: 1, minWidth: 0, paddingBottom: 20 },
-  period: { color: INK_4, fontSize: 11, fontWeight: '800', letterSpacing: 1.4, marginBottom: 8 },
-
-  card: {
-    position: 'relative',
-    overflow: 'hidden',
-    borderRadius: 18,
-    borderWidth: 1,
-    borderColor: ETCH,
-    backgroundColor: PANEL,
-  },
-  cardGlow: { opacity: 0.32, transform: [{ scale: 1.6 }] },
-  cardInner: { flexDirection: 'row', alignItems: 'center', gap: 14, padding: 14 },
-  cardArtWrap: { position: 'relative', width: 68, height: 68 },
-  cardArt: { width: 68, height: 68, borderRadius: 12, backgroundColor: 'rgba(255,255,255,0.05)' },
-  cardArtEmpty: { borderWidth: 1, borderColor: ETCH },
-  cardPlay: {
-    position: 'absolute',
-    right: -4,
-    bottom: -4,
-    width: 28,
-    height: 28,
-    borderRadius: 999,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  cardBody: { flex: 1, minWidth: 0 },
-  cardTitle: { color: INK, fontSize: 15, fontWeight: '800', letterSpacing: -0.3 },
-  cardMeta: { marginTop: 3, color: INK_3, fontSize: 13, fontWeight: '600' },
-  cardStat: { flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 8 },
-  cardStatText: { fontSize: 12, fontWeight: '800' },
-
-  stateBox: { paddingVertical: 40, alignItems: 'center' },
-  errorBox: {
-    padding: 20,
-    borderRadius: 18,
-    borderWidth: 1,
-    borderColor: ETCH,
-    backgroundColor: PANEL,
-    gap: 14,
-    alignItems: 'flex-start',
-  },
-  errorText: { color: INK_2, fontSize: 14, lineHeight: 21 },
-  retry: {
-    minHeight: 38,
-    paddingHorizontal: 20,
-    justifyContent: 'center',
-    borderRadius: 10,
-    borderWidth: 1,
-  },
-  retryText: { color: INK, fontSize: 12, fontWeight: '800', letterSpacing: 1 },
-  empty: { color: INK_3, fontSize: 14, lineHeight: 21, paddingVertical: 18 },
-
-  loadMore: {
-    marginTop: 6,
-    minHeight: 46,
-    alignItems: 'center',
-    justifyContent: 'center',
-    borderRadius: 12,
-    borderWidth: 1,
-  },
-  loadMoreText: { fontSize: 12, fontWeight: '800', letterSpacing: 1.2 },
-});
-
 export default WinnersTimeline;
+
+const styles = StyleSheet.create({
+  title: { color: '#fff', fontSize: 28, fontWeight: '800' },
+  em: { fontFamily: SERIF, fontStyle: 'italic', fontWeight: '400' },
+  subtitle: { color: 'rgba(255,255,255,0.65)', fontSize: 14, marginTop: 4, lineHeight: 20 },
+  b: { color: '#fff', fontWeight: '800' },
+  muted: { color: 'rgba(255,255,255,0.65)', fontSize: 14, lineHeight: 20, textAlign: 'center' },
+  emptyB: { color: '#fff', fontSize: 16, fontWeight: '800' },
+  seg: { flexDirection: 'row', padding: 3, borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.08)' },
+  segBtn: { paddingHorizontal: 14, height: 30, borderRadius: 999, justifyContent: 'center' },
+  segOn: { backgroundColor: '#fff' },
+  segText: { color: 'rgba(255,255,255,0.8)', fontSize: 13, fontWeight: '700' },
+  sk: { borderRadius: 18, backgroundColor: 'rgba(255,255,255,0.07)' },
+  error: { alignItems: 'center', gap: 10, paddingVertical: 24 },
+  pill: { flexDirection: 'row', alignItems: 'center', gap: 7, height: 42, paddingHorizontal: 16, borderRadius: 21, backgroundColor: 'rgba(255,255,255,0.12)' },
+  pillText: { color: '#fff', fontSize: 14, fontWeight: '800' },
+  latest: { padding: 14, borderRadius: 20, overflow: 'hidden', backgroundColor: 'rgba(255,255,255,0.06)', borderWidth: 1, borderColor: 'rgba(255,255,255,0.08)', gap: 12 },
+  latestArt: { width: 100, height: 100, borderRadius: 12 },
+  kicker: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  kickerText: { flex: 1, color: 'rgba(255,255,255,0.75)', fontSize: 12 },
+  latestTitle: { color: '#fff', fontSize: 24, lineHeight: 28, fontFamily: SERIF, fontStyle: 'italic' },
+  latestArtist: { color: 'rgba(255,255,255,0.8)', fontSize: 14 },
+  tags: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
+  tag: { flexDirection: 'row', alignItems: 'center', gap: 5, paddingHorizontal: 9, paddingVertical: 4, borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.1)' },
+  tagText: { color: '#fff', fontSize: 11.5, fontWeight: '700' },
+  play: { width: 42, height: 42, borderRadius: 21, alignItems: 'center', justifyContent: 'center' },
+  medal: { paddingHorizontal: 7, height: 20, borderRadius: 10, alignItems: 'center', justifyContent: 'center' },
+  medalSm: { height: 16, paddingHorizontal: 5, borderRadius: 8 },
+  medalText: { color: '#fff', fontSize: 10, fontWeight: '900', letterSpacing: 0.6 },
+  wall: { flexDirection: 'row', flexWrap: 'wrap', gap: 12, marginTop: 18 },
+  rail: { alignItems: 'center', borderTopWidth: 2, borderTopColor: 'rgba(216,169,59,0.6)', paddingTop: 0, marginBottom: 6 },
+  cover: { borderRadius: 14, overflow: 'hidden', backgroundColor: 'rgba(255,255,255,0.06)' },
+  tilePlay: { position: 'absolute', left: 8, bottom: 8, width: 34, height: 34, borderRadius: 17, alignItems: 'center', justifyContent: 'center' },
+  tileCard: { position: 'absolute', right: 8, bottom: 8, width: 32, height: 32, borderRadius: 16, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(7,9,15,0.65)' },
+  ribbon: { position: 'absolute', top: 8, left: 8, paddingHorizontal: 7, paddingVertical: 2, borderRadius: 6 },
+  ribbonText: { color: '#fff', fontSize: 10.5, fontWeight: '800' },
+  tileDate: { color: 'rgba(255,255,255,0.55)', fontSize: 11.5, marginTop: 8 },
+  tileTitle: { color: '#fff', fontSize: 14, fontWeight: '800', marginTop: 1 },
+  tileSub: { color: 'rgba(255,255,255,0.6)', fontSize: 12, marginTop: 1 },
+  more: { marginTop: 16, height: 46, borderRadius: 23, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(255,255,255,0.08)' },
+});

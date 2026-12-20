@@ -1,387 +1,264 @@
-// src/components/Header.tsx
-// Ported from web header.jsx + header.scss
-// Single-row layout: Logo | Search | Nav items with icons | User avatar + menu
-
-import React, { useState } from 'react';
-import {
-  View,
-  Text,
-  TextInput,
-  TouchableOpacity,
-  StyleSheet,
-  Dimensions,
-  Image,
-  Modal,
-  Pressable,
-} from 'react-native';
+// src/components/Header.tsx — mobile port of web header.jsx (Dec 2026 redesign).
+//
+// The phone header, 56px:
+//   • Left: the logo in a pill with a two-line menu mark. It opens the menu
+//     (your account, the links the bottom bar doesn't have, Settings, Help,
+//     Log out). A dot on the mark means something new is inside.
+//   • Right: Messages with its unread count.
+// No profile picture: the logo is the one constant, so every user's header
+// looks the same. Search lives in the bottom bar's Search tab.
+//
+// The logo is the remastered wordmark (components/UnisWordmark) in the
+// user's theme. It stretches once when the app opens (web: the "breath"),
+// and presses in on tap. While music plays it pops on every kick and
+// (a little smaller) every snare (utils/bassReactor + utils/logoMotion), and
+// it reacts to the player (utils/logoGestures): sway on a song change (left
+// for previous), hop on resume, squash on pause, shake when a song fails.
+// The pops stop while Now Playing covers the header, with Reduce Motion, and
+// while a gesture plays.
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { AccessibilityInfo, Animated, Easing, Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { useNavigation } from '@react-navigation/native';
-import { LinearGradient } from 'expo-linear-gradient';
-import Svg, { Circle, Line, Path } from 'react-native-svg';
+import Svg, { Path } from 'react-native-svg';
 import { useAuth } from '../context/AuthContext';
-import { getMediaUrl } from '../services/axiosInstance';
-import UnisLogo from '../../assets/unisLogoThree.svg';
-import { FindIcon, VoteIcon, AwardsIcon, EarningsIcon, MenuIcon, SearchIcon as GlowSearchIcon } from '../icons/UnisIcons';
-import SearchOverlay from './SearchOverlay';
-import { openDrawer } from '../navigation/navigationRef';
+import { useUnisTheme, mix } from '../theme/unisTheme';
+import { MessagesIcon } from '../icons/UnisIcons';
+import { openDrawer, openScreen } from '../navigation/navigationRef';
+import useUnreadMessages from '../hooks/useUnreadMessages';
+import UnisWordmark from './UnisWordmark';
+import { usePlayer } from '../context/PlayerContext';
+import { attachDeck, ensureRunning, isPulseEnabled, subscribeBeat } from '../utils/bassReactor';
+import { createLogoMotionState, logoScale, stepLogoMotion } from '../utils/logoMotion';
+import { createGesturePlayer, createPlaybackGestureTracker, GESTURE_CONFIG, type GestureName } from '../utils/logoGestures';
+import { onAppEvent } from '../utils/appEvents';
+import useReducedMotion from '../hooks/useReducedMotion';
 
-const { width: SCREEN_WIDTH } = Dimensions.get('window');
-const IS_SMALL = SCREEN_WIDTH < 400;
-const IS_MOBILE = SCREEN_WIDTH < 768;
+export const HEADER_HEIGHT = 56;
 
-// ─── Design tokens (matching web header.scss) ────────────────
-const C = {
-  bgSurface: '#0a0a0f',
-  bgElevated: '#111118',
-  unisBlue: '#163387',
-  unisBlueBright: '#1d42a8',
-  textPrimary: '#e8e8ec',
-  textMuted: '#7a7a88',
-  textDim: '#4a4a56',
-  borderSubtle: 'rgba(255,255,255,0.06)',
-  borderSilver: 'rgba(192,192,192,0.15)',
-};
+const TEXT = '#f3f5fa';
 
-// ─── Nav items ───────────────────────────────────────────────
-const NAV_ITEMS = [
-  { label: 'Vote', route: 'Vote', icon: 'vote' },
-  { label: 'Awards', route: 'Milestones', icon: 'awards' },
-  { label: 'Find', route: 'Find', icon: 'find' },
-  { label: 'Earnings', route: 'Earnings', icon: 'earnings' },
-];
+// The stretch plays once per app launch (web: once per browser session).
+let breathed = false;
 
-// ─── Unis Glow icons — outline when idle, gradient-filled when active ───
-const NavIcon: React.FC<{ type: string; active: boolean }> = ({ type, active }) => {
-  const props = { size: 16, active };
-  switch (type) {
-    case 'vote': return <VoteIcon {...props} />;
-    case 'awards': return <AwardsIcon {...props} />;
-    case 'find': return <FindIcon {...props} />;
-    case 'earnings': return <EarningsIcon {...props} />;
-    default: return null;
-  }
-};
-
-// Theme wordmarks — same files the web header switches between.
-const LOGO_MAP: Record<string, any> = {
-  orange: require('../../assets/brand/logo-orange.png'),
-  red: require('../../assets/brand/logo-red.png'),
-  green: require('../../assets/brand/logo-green.png'),
-  purple: require('../../assets/brand/logo-purple.png'),
-  yellow: require('../../assets/brand/logo-gold.png'),
-  dianna: require('../../assets/brand/logo-dianna.png'),
-};
-
-// ═════════════════════════════════════════════════════════════
-// COMPONENT
-// ═════════════════════════════════════════════════════════════
 const Header: React.FC = () => {
   const insets = useSafeAreaInsets();
-  const navigation = useNavigation<any>();
-  const { user, logout, theme } = useAuth() as any;
-  const [searchOpen, setSearchOpen] = useState(false);
-  const [menuVisible, setMenuVisible] = useState(false);
-  const [searchFocused, setSearchFocused] = useState(false);
+  const t = useUnisTheme();
+  const { user, isGuest, theme } = useAuth();
+  const signedIn = !!user && !isGuest;
+  const unread = useUnreadMessages(signedIn);
 
-  const handleHome = () => navigation.navigate('Home', { screen: 'Feed' });
-  const handleLogout = async () => { setMenuVisible(false); await logout(); };
-  const handleProfile = () => { setMenuVisible(false); navigation.navigate('Settings'); };
-  const handleHelp = () => { setMenuVisible(false); navigation.navigate('Help'); };
-  const goSearchResult = (screen: string, params: any) => {
-    if (screen === 'Discover') navigation.navigate('Discover', params);
-    else navigation.navigate('Home', { screen, params });
-  };
-  const logoSize = IS_MOBILE ? 68 : 92;
-  const themedLogo = LOGO_MAP[theme];
+  const press = useRef(new Animated.Value(1)).current;
+  const breath = useRef(new Animated.Value(breathed ? 1 : 0)).current;
+  const beat = useRef(new Animated.Value(1)).current;
+  const reduced = useReducedMotion();
+  const { currentMedia, isPlaying, isExpanded, activeDeckRef, navDirectionRef } = usePlayer();
+  const mediaId: string | null = currentMedia ? (currentMedia.qid || currentMedia.id || currentMedia.songId || null) : null;
 
-  const getInitial = () => user?.username?.charAt(0).toUpperCase() || 'U';
-  const avatarUrl = getMediaUrl(user?.photoUrl);
+  // ── Gestures ──
+  const [gestureTransform, setGestureTransform] = useState<any[]>([]);
+  const gestureRef = useRef<ReturnType<typeof createGesturePlayer> | null>(null);
+  if (!gestureRef.current) gestureRef.current = createGesturePlayer(setGestureTransform);
+  const trackerRef = useRef<ReturnType<typeof createPlaybackGestureTracker> | null>(null);
+  if (!trackerRef.current) trackerRef.current = createPlaybackGestureTracker();
+  const prevMediaIdRef = useRef(mediaId);   // the restored song on launch isn't a change
+  const prevPlayingRef = useRef(isPlaying);
+  const pauseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hasPlayedRef = useRef(false);
+  const isPlayingRef = useRef(isPlaying);
+  isPlayingRef.current = isPlaying;
 
-  // Determine active route
-  const currentRoute = navigation.getState?.()?.routes?.[navigation.getState?.()?.index]?.name || '';
+  const runGesture = useCallback((name: GestureName, opts?: { direction?: number }) => {
+    if (reduced) return;
+    gestureRef.current?.play(name, opts);
+  }, [reduced]);
+
+  // Song change → sway; resume → hop; pause → squash.
+  useEffect(() => {
+    const now = Date.now();
+    const tracker = trackerRef.current!;
+    const clearPause = () => { if (pauseTimerRef.current) { clearTimeout(pauseTimerRef.current); pauseTimerRef.current = null; } };
+
+    if (mediaId !== prevMediaIdRef.current) {
+      const hadPrevious = prevMediaIdRef.current != null;
+      prevMediaIdRef.current = mediaId;
+      if (mediaId != null) {
+        clearPause();
+        const result = tracker.songChanged({ hadPrevious, navMarker: navDirectionRef.current, nowMs: now });
+        navDirectionRef.current = null;
+        if (result) runGesture('sway', { direction: result.direction });
+      }
+    }
+
+    if (isPlaying !== prevPlayingRef.current) {
+      prevPlayingRef.current = isPlaying;
+      if (isPlaying) {
+        hasPlayedRef.current = true;
+        clearPause();
+        if (tracker.playStarted({ nowMs: now }) === 'hop') runGesture('hop');
+      } else if (tracker.playStopped({ ended: false, nowMs: now })) {
+        clearPause();
+        pauseTimerRef.current = setTimeout(() => {
+          pauseTimerRef.current = null;
+          if (isPlayingRef.current) return; // a blip, not a pause
+          tracker.pauseConfirmed();
+          runGesture('squash');
+        }, GESTURE_CONFIG.pauseConfirmMs);
+      }
+    }
+  }, [mediaId, isPlaying, navDirectionRef, runGesture]);
+
+  // A song that fails to play → shake (not before anything has played).
+  useEffect(() => onAppEvent('playback-failed', () => {
+    if (hasPlayedRef.current) runGesture('shake');
+  }), [runGesture]);
+
+  useEffect(() => () => {
+    if (pauseTimerRef.current) clearTimeout(pauseTimerRef.current);
+    gestureRef.current?.stop();
+  }, []);
+
+  // ── Beat pops ── (no React state per frame: the Animated.Value is set directly)
+  useEffect(() => {
+    if (reduced || !isPulseEnabled() || !isPlaying || isExpanded) { beat.setValue(1); return undefined; }
+    let unsubscribe: (() => void) | null = null;
+    const start = () => {
+      if (!attachDeck(activeDeckRef.current)) return false;
+      const m = createLogoMotionState();
+      unsubscribe = subscribeBeat((frame) => {
+        const deck = activeDeckRef.current;
+        attachDeck(deck);
+        if (!deck || deck.muted || deck.volume === 0 || gestureRef.current?.running()) {
+          m.pulse = 0;
+          beat.setValue(1);
+          return;
+        }
+        beat.setValue(logoScale(stepLogoMotion(m, frame)));
+      });
+      ensureRunning();
+      return true;
+    };
+    // The graph can still be waking up on the first play: try once more.
+    const retry = start() ? null : setTimeout(start, 800);
+    return () => {
+      if (retry) clearTimeout(retry);
+      unsubscribe?.();
+      beat.setValue(1);
+    };
+  }, [reduced, isPlaying, isExpanded, activeDeckRef, beat]);
+
+  useEffect(() => {
+    if (breathed) return undefined;
+    breathed = true;
+    let anim: Animated.CompositeAnimation | null = null;
+    AccessibilityInfo.isReduceMotionEnabled()
+      .catch(() => false)
+      .then((reduced) => {
+        if (reduced) { breath.setValue(1); return; }
+        anim = Animated.timing(breath, { toValue: 1, duration: 1500, delay: 400, easing: Easing.linear, useNativeDriver: true });
+        anim.start();
+      });
+    return () => anim?.stop();
+  }, [breath]);
+
+  // web @keyframes logoStretch
+  const STEPS = [0, 0.18, 0.36, 0.52, 0.65, 0.76, 0.86, 1];
+  const scaleX = breath.interpolate({ inputRange: STEPS, outputRange: [1, 1.15, 0.92, 1.08, 0.97, 1.03, 0.99, 1] });
+  const scaleY = breath.interpolate({ inputRange: STEPS, outputRange: [1, 0.91, 1.06, 0.96, 1.02, 0.99, 1.01, 1] });
+
+  const pressIn = () => Animated.timing(press, { toValue: 0.93, duration: 80, useNativeDriver: true }).start();
+  const pressOut = () => Animated.timing(press, { toValue: 1, duration: 160, easing: Easing.out(Easing.ease), useNativeDriver: true }).start();
+
+  const badge = unread > 99 ? '99+' : String(unread);
 
   return (
-    <LinearGradient
-      colors={['#101016', C.bgSurface]}
-      style={[styles.header, { paddingTop: insets.top }]}
-    >
-      {/* Top accent line */}
-      <LinearGradient
-        colors={['transparent', 'rgba(145,143,143,0.15)', 'rgba(29,66,168,0.2)', 'rgba(145,143,143,0.15)', 'transparent']}
-        start={{ x: 0, y: 0 }}
-        end={{ x: 1, y: 0 }}
-        style={styles.accentLine}
-      />
-
+    <View style={[styles.header, { paddingTop: insets.top }]}>
       <View style={styles.inner}>
-        {/* Hamburger — opens the sidebar */}
-        <TouchableOpacity onPress={() => openDrawer()} style={styles.hamburger} accessibilityLabel="Toggle navigation menu" hitSlop={6}>
-          <MenuIcon size={20} />
-        </TouchableOpacity>
-
-        {/* Logo (follows the theme) */}
-        <TouchableOpacity onPress={handleHome} style={styles.logoWrap} activeOpacity={0.8} accessibilityLabel="Unis home">
-          {themedLogo
-            ? <Image source={themedLogo} style={{ width: logoSize, height: logoSize }} resizeMode="contain" />
-            : <UnisLogo width={logoSize} height={logoSize} />}
-        </TouchableOpacity>
-
-        {/* Search — opens the full-screen search */}
-        <TouchableOpacity style={styles.searchWrap} onPress={() => setSearchOpen(true)} activeOpacity={0.8} accessibilityRole="search" accessibilityLabel="Search">
-          {!IS_SMALL ? (
-            <View style={styles.searchBar}>
-              <GlowSearchIcon size={16} />
-              <Text style={[styles.searchInput, { color: C.textDim }]} numberOfLines={1}>Search artists, songs...</Text>
-            </View>
-          ) : (
-            <View style={{ alignSelf: 'flex-end' }}><GlowSearchIcon size={19} /></View>
-          )}
-        </TouchableOpacity>
-
-        {/* Nav items */}
-        <View style={styles.navRow}>
-          {NAV_ITEMS.map((item) => {
-            const isActive = currentRoute === item.route;
-            return (
-              <TouchableOpacity
-                key={item.label}
-                style={[styles.navItem, isActive && styles.navItemActive]}
-                onPress={() => navigation.navigate(item.route)}
-                activeOpacity={0.7}
-              >
-                <NavIcon type={item.icon} active={isActive} />
-                {!IS_MOBILE && (
-                  <Text style={[styles.navLabel, isActive && styles.navLabelActive]}>
-                    {item.label}
-                  </Text>
-                )}
-              </TouchableOpacity>
-            );
-          })}
-
-          {/* Divider */}
-          <View style={styles.divider} />
-
-          {/* User avatar */}
-          <TouchableOpacity
-            style={styles.avatar}
-            onPress={() => setMenuVisible(true)}
-            activeOpacity={0.8}
+        <Animated.View style={{ transform: [{ scale: press }] }}>
+          <Pressable
+            onPress={openDrawer}
+            onPressIn={pressIn}
+            onPressOut={pressOut}
+            style={({ pressed }) => [styles.pill, pressed && styles.pillPressed]}
+            accessibilityRole="button"
+            accessibilityLabel={unread > 0 ? 'Open menu, something new inside' : 'Open menu'}
           >
-            {avatarUrl ? (
-              <Image source={{ uri: avatarUrl }} style={styles.avatarImage} />
-            ) : (
-              <Text style={styles.avatarInitial}>{getInitial()}</Text>
-            )}
-          </TouchableOpacity>
-        </View>
-      </View>
+            <Svg width={18} height={18} viewBox="0 0 24 24" fill="none">
+              <Path d="M4 8h16M4 16h10" stroke={TEXT} strokeWidth={2.2} strokeLinecap="round" />
+            </Svg>
+            <Animated.View style={{ transform: [{ scaleX }, { scaleY }] }}>
+              <Animated.View style={{ transform: [...gestureTransform, { scale: beat }] }}>
+                <UnisWordmark height={15} decorative />
+              </Animated.View>
+            </Animated.View>
+            {unread > 0 && <View style={[styles.menuDot, { backgroundColor: mix(t.primary, '#ffffff', 0.45) }]} />}
+          </Pressable>
+        </Animated.View>
 
-      {/* Dropdown menu — uses Modal for proper layering */}
-      <Modal
-        visible={menuVisible}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setMenuVisible(false)}
-      >
-        <Pressable style={styles.menuBackdrop} onPress={() => setMenuVisible(false)}>
-          <View style={[styles.menuDropdown, { top: insets.top + 60, right: 16 }]}>
-            {user && (
-              <View style={styles.menuUserInfo}>
-                <Text style={styles.menuUsername}>{user.username}</Text>
-              </View>
-            )}
-            <TouchableOpacity style={styles.menuItem} onPress={handleProfile}>
-              <Text style={styles.menuItemText}>Profile & settings</Text>
-            </TouchableOpacity>
-            <TouchableOpacity style={styles.menuItem} onPress={handleHelp}>
-              <Text style={styles.menuItemText}>Help</Text>
-            </TouchableOpacity>
-            <View style={styles.menuDivider} />
-            <TouchableOpacity style={styles.menuItem} onPress={handleLogout}>
-              <Text style={styles.menuItemLogout}>Log out</Text>
-            </TouchableOpacity>
+        {signedIn && (
+          <View style={styles.right}>
+            <Pressable
+              onPress={() => openScreen('Messages')}
+              style={({ pressed }) => [styles.round, pressed && styles.roundPressed]}
+              accessibilityRole="button"
+              accessibilityLabel={unread > 0 ? `Messages, ${unread} unread` : 'Messages'}
+            >
+              <MessagesIcon size={20} color={TEXT} />
+              {unread > 0 && (
+                <View style={[styles.count, { backgroundColor: t.primary }]}>
+                  <Text style={[styles.countText, theme === 'yellow' && { color: '#0c1018' }]}>{badge}</Text>
+                </View>
+              )}
+            </Pressable>
           </View>
-        </Pressable>
-      </Modal>
-
-      <SearchOverlay visible={searchOpen} onClose={() => setSearchOpen(false)} onNavigate={goSearchResult} />
-    </LinearGradient>
+        )}
+      </View>
+    </View>
   );
 };
 
-// ═════════════════════════════════════════════════════════════
-// STYLES
-// ═════════════════════════════════════════════════════════════
 const styles = StyleSheet.create({
-  header: {
-    width: '100%',
-    borderBottomWidth: 0.5,
-    borderBottomColor: C.borderSilver,
-  },
-  accentLine: {
-    position: 'absolute',
-    top: 0,
-    left: 0,
-    right: 0,
-    height: 1,
-    zIndex: 1,
-  },
-  inner: {
+  header: { width: '100%', backgroundColor: 'rgba(9, 12, 19, 0.97)', zIndex: 10 },
+  inner: { height: HEADER_HEIGHT, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 14, gap: 12 },
+  pill: {
+    height: 40,
     flexDirection: 'row',
     alignItems: 'center',
-    height: IS_MOBILE ? 56 : 65,
-    paddingHorizontal: IS_MOBILE ? 10 : 24,
-    gap: IS_MOBILE ? 8 : 24,
+    gap: 9,
+    paddingLeft: 11,
+    paddingRight: 13,
+    borderRadius: 22,
+    backgroundColor: 'rgba(255,255,255,0.06)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.09)',
   },
-
-  hamburger: { width: 34, height: 34, alignItems: 'center', justifyContent: 'center' },
-  // Logo
-  logoWrap: {
-    flexShrink: 0,
-  },
-
-  // Search
-  searchWrap: {
-    flex: 1,
+  pillPressed: { backgroundColor: 'rgba(255,255,255,0.09)' },
+  menuDot: { position: 'absolute', top: 7, left: 9, width: 8, height: 8, borderRadius: 4, borderWidth: 2, borderColor: '#07090f' },
+  right: { flexDirection: 'row', alignItems: 'center', gap: 8, marginLeft: 'auto' },
+  round: {
+    width: 40,
+    height: 40,
+    borderRadius: 22,
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  searchBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    height: 38,
-    width: '100%',
-    maxWidth: 400,
-    paddingHorizontal: 16,
-    borderRadius: 100,
-    backgroundColor: 'rgba(255,255,255,0.04)',
+    backgroundColor: 'rgba(255,255,255,0.06)',
     borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.07)',
+    borderColor: 'rgba(255,255,255,0.09)',
   },
-  searchBarFocused: {
-    backgroundColor: 'rgba(255,255,255,0.07)',
-    borderColor: 'rgba(29,66,168,0.45)',
-  },
-  searchInput: {
-    flex: 1,
-    color: C.textPrimary,
-    fontSize: 13,
-    height: '100%',
-    padding: 0,
-  },
-
-  // Nav
-  navRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: IS_MOBILE ? 2 : 4,
-    flexShrink: 0,
-  },
-  navItem: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    paddingVertical: 7,
-    paddingHorizontal: IS_MOBILE ? 8 : 12,
-    borderRadius: 100,
-  },
-  navItemActive: {
-    backgroundColor: 'rgba(29,66,168,0.1)',
-    borderWidth: 1,
-    borderColor: 'rgba(29,66,168,0.18)',
-  },
-  navLabel: {
-    color: C.textMuted,
-    fontSize: 12,
-    fontWeight: '500',
-    letterSpacing: 0.2,
-  },
-  navLabelActive: {
-    color: '#5b8fd8',
-  },
-
-  // Divider
-  divider: {
-    width: 1,
-    height: 22,
-    backgroundColor: C.borderSubtle,
-    marginHorizontal: IS_MOBILE ? 4 : 8,
-  },
-
-  // Avatar
-  avatar: {
-    width: IS_MOBILE ? 30 : 36,
-    height: IS_MOBILE ? 30 : 36,
-    borderRadius: 18,
-    borderWidth: 1.5,
-    borderColor: 'rgba(145,143,143,0.25)',
-    backgroundColor: C.unisBlue,
-    alignItems: 'center',
-    justifyContent: 'center',
-    overflow: 'hidden',
-  },
-  avatarImage: {
-    width: '100%',
-    height: '100%',
-    borderRadius: 18,
-  },
-  avatarInitial: {
-    color: 'rgba(255,255,255,0.9)',
-    fontSize: IS_MOBILE ? 11 : 14,
-    fontWeight: '600',
-  },
-
-  // Dropdown menu
-  menuBackdrop: {
-    flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.4)',
-  },
-  menuDropdown: {
+  roundPressed: { backgroundColor: 'rgba(255,255,255,0.1)', transform: [{ scale: 0.94 }] },
+  count: {
     position: 'absolute',
-    width: 180,
-    backgroundColor: C.bgElevated,
-    borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.12)',
+    top: -3,
+    right: -3,
+    minWidth: 18,
+    height: 18,
+    paddingHorizontal: 5,
     borderRadius: 10,
-    padding: 6,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 8 },
-    shadowOpacity: 0.5,
-    shadowRadius: 16,
-    elevation: 20,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 2,
+    borderColor: '#07090f',
   },
-  menuUserInfo: {
-    paddingHorizontal: 10,
-    paddingTop: 8,
-    paddingBottom: 6,
-  },
-  menuUsername: {
-    color: C.textPrimary,
-    fontSize: 13,
-    fontWeight: '600',
-  },
-  menuDivider: {
-    height: 1,
-    backgroundColor: C.borderSubtle,
-    marginVertical: 4,
-  },
-  menuItem: {
-    paddingVertical: 8,
-    paddingHorizontal: 10,
-    borderRadius: 6,
-  },
-  menuItemText: {
-    color: C.textMuted,
-    fontSize: 12.5,
-    fontWeight: '500',
-  },
-  menuItemLogout: {
-    color: '#c45555',
-    fontSize: 12.5,
-    fontWeight: '500',
-  },
+  countText: { color: '#fff', fontSize: 11, fontWeight: '700', fontVariant: ['tabular-nums'] },
 });
 
 export default Header;

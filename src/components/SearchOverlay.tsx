@@ -6,6 +6,8 @@
 //   • Zero state: Recent (last 5, stored on the device) + Trending
 //   • Typing (2+ chars, debounced 250ms): /v1/search/suggestions —
 //     top result, then artists, songs, jurisdictions, with the match bolded
+//   • Three words or more also search the lyrics: "From the lyrics" shows
+//     the matching line with the typed words underlined (utils/lyricSearch)
 //   • Search key → Discover with the query (web's /discover?q=)
 // ─────────────────────────────────────────────────────────────
 import React, { useCallback, useEffect, useRef, useState } from 'react';
@@ -17,6 +19,8 @@ import axiosInstance from '../services/axiosInstance';
 import { buildUrl } from '../utils/buildUrl';
 import { useUnisTheme } from '../theme/unisTheme';
 import { SearchIcon, ArrowBackIcon, CloseIcon } from '../icons/UnisIcons';
+import { fetchLyricMatches, canSearchLyrics, type LyricMatch } from '../utils/lyricSearch';
+import { LyricLine, MicGlyph } from './LyricMatches';
 
 const RECENT_KEY = 'unis_recent_searches';
 
@@ -49,6 +53,7 @@ const SearchOverlay: React.FC<{ visible: boolean; onClose: () => void; onNavigat
   const [trending, setTrending] = useState<Item[]>([]);
   const [recent, setRecent] = useState<Item[]>([]);
   const [loading, setLoading] = useState(false);
+  const [lyricMatches, setLyricMatches] = useState<LyricMatch[]>([]);
 
   useEffect(() => {
     const timer = setTimeout(() => setDebounced(query), 250);
@@ -77,6 +82,14 @@ const SearchOverlay: React.FC<{ visible: boolean; onClose: () => void; onNavigat
     return () => { active = false; };
   }, [debounced]);
 
+  // ★ "From the lyrics" — find a song by a line (three words or more).
+  useEffect(() => {
+    if (!canSearchLyrics(debounced)) { setLyricMatches([]); return undefined; }
+    let active = true;
+    fetchLyricMatches(debounced, { limit: 4 }).then((list) => { if (active) setLyricMatches(list); });
+    return () => { active = false; };
+  }, [debounced]);
+
   const saveRecent = useCallback(async (item: Item) => {
     const updated = [{ id: item.id, name: item.name, type: item.type, artworkUrl: item.artworkUrl }, ...recent.filter((s) => s.id !== item.id)].slice(0, 5);
     setRecent(updated);
@@ -96,8 +109,38 @@ const SearchOverlay: React.FC<{ visible: boolean; onClose: () => void; onNavigat
   const close = () => {
     setQuery('');
     setSuggestions(null);
+    setLyricMatches([]);
     onClose();
   };
+
+  const openLyric = (m: LyricMatch) => {
+    saveRecent({ id: m.songId, name: m.title, type: 'song', artworkUrl: m.artworkUrl || null });
+    close();
+    onNavigate('Song', { songId: m.songId });
+  };
+
+  const lyricsSection = lyricMatches.length > 0 ? (
+    <View style={styles.section}>
+      <View style={[styles.sectionHead, { justifyContent: 'flex-start', gap: 6 }]}>
+        <MicGlyph size={14} color="rgba(255,255,255,0.55)" />
+        <Text style={styles.sectionTitle}>From the lyrics</Text>
+      </View>
+      {lyricMatches.map((m) => {
+        const art = buildUrl(m.artworkUrl || undefined);
+        return (
+          <Pressable key={`ly-${m.songId}`} style={({ pressed }) => [styles.row, pressed && { backgroundColor: 'rgba(255,255,255,0.06)' }]} onPress={() => openLyric(m)} accessibilityLabel={`${m.title} by ${m.artistName}. Lyrics match: ${m.line}`}>
+            <View style={[styles.art, { width: 44, height: 44, borderRadius: 10 }]}>
+              {art ? <Image source={{ uri: art }} style={StyleSheet.absoluteFill} /> : <Placeholder type="song" />}
+            </View>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.name} numberOfLines={1}>{m.title} <Text style={styles.subtitle}>· {m.artistName}</Text></Text>
+              <LyricLine match={m} numberOfLines={1} />
+            </View>
+          </Pressable>
+        );
+      })}
+    </View>
+  ) : null;
 
   const select = (item: Item) => {
     saveRecent(item);
@@ -163,7 +206,7 @@ const SearchOverlay: React.FC<{ visible: boolean; onClose: () => void; onNavigat
               ref={inputRef}
               value={query}
               onChangeText={setQuery}
-              placeholder="Search artists, songs, jurisdictions..."
+              placeholder="Search songs, artists, lyrics"
               placeholderTextColor="rgba(255,255,255,0.4)"
               style={styles.input}
               autoCorrect={false}
@@ -197,13 +240,18 @@ const SearchOverlay: React.FC<{ visible: boolean; onClose: () => void; onNavigat
                 </View>
               )}
             </>
-          ) : suggestions && suggestions.totalCount > 0 ? (
-            <View style={styles.section}>
-              {flat.map(({ item, top }) => <Row key={`${item.type}-${item.id}`} item={item} top={top} />)}
+          ) : (suggestions && suggestions.totalCount > 0) || lyricMatches.length > 0 ? (
+            <>
+              {suggestions && suggestions.totalCount > 0 && (
+                <View style={styles.section}>
+                  {flat.map(({ item, top }) => <Row key={`${item.type}-${item.id}`} item={item} top={top} />)}
+                </View>
+              )}
+              {lyricsSection}
               <Pressable style={styles.all} onPress={fullSearch}>
                 <Text style={[styles.action, { color: t.textAccent }]}>See all results for “{query}”</Text>
               </Pressable>
-            </View>
+            </>
           ) : suggestions ? (
             <View style={styles.empty}>
               <Text style={styles.emptyTitle}>No results for “{query}”</Text>

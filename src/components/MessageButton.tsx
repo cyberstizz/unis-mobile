@@ -24,6 +24,8 @@ interface MessageButtonProps {
   recipientName?: string;
   recipientPhotoUrl?: string | null;
   style?: object;
+  /** A round icon button (the artist page's action row). */
+  iconOnly?: boolean;
 }
 
 const MessageButton: React.FC<MessageButtonProps> = ({
@@ -31,6 +33,7 @@ const MessageButton: React.FC<MessageButtonProps> = ({
   recipientName,
   recipientPhotoUrl = null,
   style,
+  iconOnly = false,
 }) => {
   const { user } = useAuth();
   const navigation = useNavigation<any>();
@@ -58,6 +61,19 @@ const MessageButton: React.FC<MessageButtonProps> = ({
     });
   };
 
+  if (iconOnly) {
+    return (
+      <TouchableOpacity
+        style={[styles.round, style]}
+        onPress={onPress}
+        accessibilityRole="button"
+        accessibilityLabel={recipientName ? `Message ${recipientName}` : 'Message'}
+      >
+        <MessageCircle size={20} color="#FFFFFF" />
+      </TouchableOpacity>
+    );
+  }
+
   return (
     <TouchableOpacity
       style={[styles.btn, style]}
@@ -72,6 +88,16 @@ const MessageButton: React.FC<MessageButtonProps> = ({
 };
 
 const styles = StyleSheet.create({
+  round: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.16)',
+    backgroundColor: 'rgba(255, 255, 255, 0.07)',
+  },
   btn: {
     flexDirection: 'row',
     alignItems: 'center',
