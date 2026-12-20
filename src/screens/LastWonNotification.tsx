@@ -1,429 +1,320 @@
-// src/components/LastWonNotification.tsx
-// Full port of web LastWonNotification — NEW component for mobile
-// Full-screen modal with staggered reveal, ambient color, auto-dismiss progress bar
-
-import React, { useState, useEffect, useRef, useCallback } from 'react';
-import {
-  View,
-  Text,
-  StyleSheet,
-  TouchableOpacity,
-  Image,
-  Dimensions,
-  Animated,
-  Modal,
-  Pressable,
-} from 'react-native';
-import { LinearGradient } from 'expo-linear-gradient';
-import { useNavigation } from '@react-navigation/native';
-import * as SecureStore from 'expo-secure-store';
-import Svg, { Path, Line, Circle, Polyline, Polygon } from 'react-native-svg';
-
+// src/screens/LastWonNotification.tsx — mobile port of web
+// src/LastWonNotification.jsx (redesigned Nov 2026).
+//
+// Shows the latest winner in the listener's area (Song of the Day, Song of
+// the Week or Artist of the Day) at most once a day, when they land on Home
+// or the Feed. A winner they haven't seen yet goes first; when every winner
+// has been seen, the newest one shows again (once that day).
+//
+//   • A results moment earns a ceremony, so the staged reveal stays:
+//     badge → date → title and actions.
+//   • It never blocks the screen (no modal, no dimmed backdrop) and waits its
+//     turn: not while Now Playing is open. It shows at most once a day, and
+//     once per app session even though Home and the Feed both mount it.
+//   • The auto-close timer pauses while a finger is on the card.
+//   • It docks above the bottom bar and the mini player.
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Animated, Easing, Image, Pressable, StyleSheet, Text, View } from 'react-native';
+import Svg, { Circle, Line, Path, Polyline } from 'react-native-svg';
 import { usePlayer } from '../context/PlayerContext';
 import { useAuth } from '../context/AuthContext';
-import axiosInstance, { getMediaUrl } from '../services/axiosInstance';
+import axiosInstance from '../services/axiosInstance';
+import { buildUrl } from '../utils/buildUrl';
 import { INTERVAL_IDS } from '../utils/IdMappings';
-import UnisLogo from '../../assets/unisLogoThree.svg';
+import { nameOf } from '../utils/displayName';
+import deviceStore from '../utils/deviceStore';
+import { openScreen } from '../navigation/navigationRef';
+import { useBottomBarLift } from '../utils/bottomBar';
+import { useUnisTheme, rgba } from '../theme/unisTheme';
+import { SERIF } from '../components/ui/kit';
 
-const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
-const IS_SMALL = SCREEN_WIDTH < 400;
 const DISPLAY_DURATION = 12000;
+const MINI_PLAYER_SPACE = 76;
 
-// ─── Design tokens ───────────────────────────────────────────
-const C = {
-  bgCard: '#0a0a0c',
-  textPrimary: '#f0f0f2',
-  textSecondary: 'rgba(255,255,255,0.55)',
-  textTertiary: 'rgba(255,255,255,0.35)',
-  unisBlue: '#163387',
-  unisBlueHover: '#1c41ad',
-  accentBlue: '#4ea8f5',
-};
-
-// ─── Award categories (matching web exactly) ─────────────────
 const CATEGORIES = [
-  { key: 'song-daily', type: 'song', intervalId: INTERVAL_IDS['daily'], badge: 'Song of the Day', icon: '🎵', secondaryLabel: 'Listen' },
-  { key: 'song-weekly', type: 'song', intervalId: INTERVAL_IDS['weekly'], badge: 'Song of the Week', icon: '🏆', secondaryLabel: 'Listen' },
-  { key: 'artist-daily', type: 'artist', intervalId: INTERVAL_IDS['daily'], badge: 'Artist of the Day', icon: '👑', secondaryLabel: 'View Profile' },
-];
+  { key: 'song-daily', type: 'song', intervalId: INTERVAL_IDS.daily, badge: 'Song of the Day', secondaryLabel: 'Listen' },
+  { key: 'song-weekly', type: 'song', intervalId: INTERVAL_IDS.weekly, badge: 'Song of the Week', secondaryLabel: 'Listen' },
+  { key: 'artist-daily', type: 'artist', intervalId: INTERVAL_IDS.daily, badge: 'Artist of the Day', secondaryLabel: 'View Profile' },
+] as const;
+type Cat = (typeof CATEGORIES)[number];
 
-const toApiDate = (date: Date) => {
-  const y = date.getFullYear();
-  const m = String(date.getMonth() + 1).padStart(2, '0');
-  const d = String(date.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
-};
-
-const toDisplayDate = (dateStr: string) => {
-  if (!dateStr) return '';
-  const d = new Date(dateStr + 'T00:00:00');
-  return d.toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' });
-};
-
-const toWeeklyRange = (dateStr: string) => {
-  if (!dateStr) return '';
-  const end = new Date(dateStr + 'T00:00:00');
-  const start = new Date(end);
-  start.setDate(start.getDate() - 6);
-  const sameMonth = start.getMonth() === end.getMonth();
-  const startStr = start.toLocaleDateString('en-US', { month: 'long', day: 'numeric' });
-  const endDay = end.getDate();
-  const year = end.getFullYear();
-  if (sameMonth) return `${startStr} – ${endDay}, ${year}`;
-  const endStr = end.toLocaleDateString('en-US', { month: 'long', day: 'numeric' });
-  return `${startStr} – ${endStr}, ${year}`;
-};
-
-// ─── SVG Icons ───────────────────────────────────────────────
-const CloseIcon = () => (
-  <Svg width={16} height={16} viewBox="0 0 24 24" fill="none" stroke="rgba(255,255,255,0.7)" strokeWidth={2}>
-    <Line x1={18} y1={6} x2={6} y2={18} /><Line x1={6} y1={6} x2={18} y2={18} />
-  </Svg>
-);
-
-const VoteIcon = () => (
-  <Svg width={16} height={16} viewBox="0 0 24 24" fill="none" stroke="#fff" strokeWidth={2.5} strokeLinecap="round" strokeLinejoin="round">
-    <Path d="M22 11.08V12a10 10 0 1 1-5.93-9.14" />
-    <Polyline points="22 4 12 14.01 9 11.01" />
-  </Svg>
-);
-
-const PlayIcon = () => (
-  <Svg width={14} height={14} viewBox="0 0 24 24">
-    <Polygon points="5,3 19,12 5,21" fill="currentColor" />
-  </Svg>
-);
-
-// ─── Interfaces ──────────────────────────────────────────────
-interface NotificationData {
-  category: typeof CATEGORIES[0];
+interface Note {
+  category: Cat;
   title: string;
   artist: string | null;
   jurisdiction: string;
+  dateLabel: string;
   date: string;
+  awardDate: string;
+  targetId: string;
   image: string | null;
-  songData: any;
-  navigateTo: { screen: string; params: any };
+  songData?: any;
+  route: { name: string; params: any };
 }
 
-const atob = (input: string): string => {
-  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=';
-  let str = input.replace(/=+$/, ''); let output = '';
-  for (let bc = 0, bs = 0, buffer, i = 0; (buffer = str.charAt(i++)); ) {
-    buffer = chars.indexOf(buffer) as any; if ((buffer as number) === -1) continue;
-    bs = bc % 4 ? bs * 64 + (buffer as number) : (buffer as number);
-    if (bc++ % 4) output += String.fromCharCode(255 & (bs >> ((-2 * bc) & 6)));
-  }
-  return output;
+const toApiDate = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+// "Today" in America/New_York (the platform's timezone). Awards dated after it
+// are skipped: the backend cron runs at UTC midnight and can write tomorrow.
+const todayInEst = () => {
+  try { return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' }).format(new Date()); } catch { return toApiDate(new Date()); }
+};
+const toDisplayDate = (s?: string) => (s ? new Date(`${s}T00:00:00`).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' }) : '');
+const toWeeklyRange = (s?: string) => {
+  if (!s) return '';
+  const end = new Date(`${s}T00:00:00`);
+  const start = new Date(end);
+  start.setDate(start.getDate() - 6);
+  const a = start.toLocaleDateString('en-US', { month: 'long', day: 'numeric' });
+  if (start.getMonth() === end.getMonth()) return `${a} – ${end.getDate()}, ${end.getFullYear()}`;
+  return `${a} – ${end.toLocaleDateString('en-US', { month: 'long', day: 'numeric' })}, ${end.getFullYear()}`;
+};
+const daysAgo = (s?: string) => {
+  if (!s) return null;
+  return Math.round((new Date(`${todayInEst()}T00:00:00`).getTime() - new Date(`${s}T00:00:00`).getTime()) / 86400000);
+};
+const dateLabelFor = (key: string, s?: string) => {
+  const n = daysAgo(s);
+  if (key === 'song-weekly') return n != null && n <= 7 ? 'LAST WEEK' : 'RECENT WIN';
+  if (n === 0) return 'TODAY';
+  if (n === 1) return 'YESTERDAY';
+  if (n != null && n < 7) return `${n} DAYS AGO`;
+  return 'RECENT WIN';
 };
 
-// ═════════════════════════════════════════════════════════════
-const LastWonNotification: React.FC = () => {
-  const navigation = useNavigation<any>();
-  const { requestPlay } = usePlayer();
+const seenKeyOf = (n: Note) => `unis-lwn-seen2:${n.category.key}:${n.awardDate || ''}:${n.targetId || n.title}`;
+const wasSeen = (n: Note) => !!deviceStore.getItem(seenKeyOf(n));
+const markSeen = (n: Note) => deviceStore.setItem(seenKeyOf(n), '1');
+const DAY_KEY = 'unis-lwn-day';
+const shownToday = () => deviceStore.getItem(DAY_KEY) === todayInEst();
+const markShownToday = () => deviceStore.setItem(DAY_KEY, todayInEst());
+const LOOKBACK_DAYS = [30, 365];
+let fetchedThisSession = false;
+
+const pickNewest = (list: Note[]) => {
+  const newest = list.reduce((d, n) => ((n.awardDate || '') > d ? n.awardDate || '' : d), '');
+  const top = list.filter((n) => (n.awardDate || '') === newest);
+  return top[Math.floor(Math.random() * top.length)];
+};
+
+const CrownIcon: React.FC<{ color?: string }> = ({ color = '#f5c451' }) => <Svg width={15} height={15} viewBox="0 0 24 24"><Path d="M3 7.5l4.6 3.7L12 4l4.4 7.2L21 7.5l-1.8 10.2a1 1 0 0 1-1 .8H5.8a1 1 0 0 1-1-.8L3 7.5z" fill={color} /></Svg>;
+
+export default function LastWonNotification() {
+  const t = useUnisTheme();
+  const lift = useBottomBarLift();
+  const { requestPlay, isExpanded, currentMedia } = usePlayer();
   const { user } = useAuth();
-
   const [visible, setVisible] = useState(false);
-  const [notification, setNotification] = useState<NotificationData | null>(null);
-  const [animStage, setAnimStage] = useState(0);
-  const hasFetchedRef = useRef(false);
-  const timerRef = useRef<any>(null);
-  const progressTimerRef = useRef<any>(null);
+  const [note, setNote] = useState<Note | null>(null);
+  const [stage, setStage] = useState(0);
+  const timers = useRef<ReturnType<typeof setTimeout>[]>([]);
+  const dismissTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const progress = useRef(new Animated.Value(1)).current;
+  const progressAnim = useRef<Animated.CompositeAnimation | null>(null);
+  const remaining = useRef(DISPLAY_DURATION);
+  const runStart = useRef(0);
+  const slide = useRef(new Animated.Value(0)).current;
+  const badgeA = useRef(new Animated.Value(0)).current;
+  const dateA = useRef(new Animated.Value(0)).current;
+  const titleA = useRef(new Animated.Value(0)).current;
+  const [queued, setQueued] = useState<Note | null>(null);
+  const jurisdictionId = (user as any)?.jurisdiction?.jurisdictionId;
 
-  // Animated values
-  const cardScale = useRef(new Animated.Value(0.92)).current;
-  const cardOpacity = useRef(new Animated.Value(0)).current;
-  const overlayOpacity = useRef(new Animated.Value(0)).current;
-  const badgeTranslateX = useRef(new Animated.Value(-60)).current;
-  const badgeOpacity = useRef(new Animated.Value(0)).current;
-  const dateOpacity = useRef(new Animated.Value(0)).current;
-  const dateTranslateY = useRef(new Animated.Value(8)).current;
-  const titleOpacity = useRef(new Animated.Value(0)).current;
-  const titleTranslateY = useRef(new Animated.Value(20)).current;
-  const actionsOpacity = useRef(new Animated.Value(0)).current;
-  const actionsTranslateY = useRef(new Animated.Value(16)).current;
-  const progressWidth = useRef(new Animated.Value(100)).current;
-
-  const jurisdictionId = user?.jurisdiction?.jurisdictionId;
-
-  const dismiss = useCallback(() => {
-    Animated.parallel([
-      Animated.timing(cardOpacity, { toValue: 0, duration: 300, useNativeDriver: true }),
-      Animated.timing(overlayOpacity, { toValue: 0, duration: 300, useNativeDriver: true }),
-    ]).start(() => {
-      setVisible(false);
-      setAnimStage(0);
-    });
-    if (timerRef.current) clearTimeout(timerRef.current);
-    if (progressTimerRef.current) clearTimeout(progressTimerRef.current);
+  const stopClock = useCallback(() => {
+    if (dismissTimer.current) clearTimeout(dismissTimer.current);
+    dismissTimer.current = null;
+    progressAnim.current?.stop();
   }, []);
 
-  // ── Fetch winners on mount (once per session) ──
+  const dismiss = useCallback(() => {
+    stopClock();
+    timers.current.forEach(clearTimeout);
+    timers.current = [];
+    Animated.timing(slide, { toValue: 0, duration: 220, useNativeDriver: true }).start(() => { setVisible(false); setStage(0); });
+  }, [stopClock, slide]);
+
+  const reveal = useCallback((picked: Note) => {
+    markSeen(picked);
+    markShownToday();
+    setVisible(true);
+    Animated.timing(slide, { toValue: 1, duration: 420, easing: Easing.out(Easing.cubic), useNativeDriver: true }).start();
+    timers.current.push(
+      setTimeout(() => { setStage(1); Animated.timing(badgeA, { toValue: 1, duration: 400, useNativeDriver: true }).start(); }, 400),
+      setTimeout(() => { setStage(2); Animated.timing(dateA, { toValue: 1, duration: 400, useNativeDriver: true }).start(); }, 1900),
+      setTimeout(() => { setStage(3); Animated.timing(titleA, { toValue: 1, duration: 450, useNativeDriver: true }).start(); }, 2600),
+    );
+  }, [slide, badgeA, dateA, titleA]);
+
   useEffect(() => {
-    if (!jurisdictionId || hasFetchedRef.current) return;
-    hasFetchedRef.current = true;
-
-    const fetchWinners = async () => {
+    if (!jurisdictionId || fetchedThisSession) return;
+    fetchedThisSession = true;
+    if (shownToday()) return;
+    (async () => {
       const today = new Date();
-      const thirtyDaysAgo = new Date(today);
-      thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
       const endDate = toApiDate(today);
-      const startDate = toApiDate(thirtyDaysAgo);
-
-      try {
-        const results = await Promise.all(
-          CATEGORIES.map(async (cat) => {
-            try {
-              const res = await axiosInstance.get(
-                `/v1/awards/past?type=${cat.type}&startDate=${startDate}&endDate=${endDate}&jurisdictionId=${jurisdictionId}&intervalId=${cat.intervalId}`
-              );
-              const awards = res.data || [];
-              if (awards.length === 0) return null;
-              const award = awards[0];
-
-              if (cat.type === 'song' && award.song) {
-                const isWeekly = cat.key === 'song-weekly';
-                return {
-                  category: cat,
-                  title: award.song.title || 'Unknown Song',
-                  artist: award.song.artist?.username || 'Unknown Artist',
-                  jurisdiction: award.jurisdiction?.name || 'Unknown',
-                  date: isWeekly ? toWeeklyRange(award.awardDate) : toDisplayDate(award.awardDate),
-                  image: getMediaUrl(award.song.artworkUrl) || getMediaUrl(award.song.artist?.photoUrl),
-                  songData: award.song,
-                  navigateTo: { screen: 'Song', params: { songId: award.song.songId || award.targetId } },
-                } as NotificationData;
-              } else if (cat.type === 'artist' && award.user) {
-                return {
-                  category: cat,
-                  title: award.user.username || 'Unknown Artist',
-                  artist: null,
-                  jurisdiction: award.jurisdiction?.name || 'Unknown',
-                  date: toDisplayDate(award.awardDate),
-                  image: getMediaUrl(award.user.photoUrl),
-                  songData: null,
-                  navigateTo: { screen: 'Artist', params: { artistId: award.user.userId || award.targetId } },
-                } as NotificationData;
-              }
-              return null;
-            } catch { return null; }
-          })
-        );
-
-        const valid = results.filter(Boolean) as NotificationData[];
-        if (valid.length === 0) return;
-        const picked = valid[Math.floor(Math.random() * valid.length)];
-        setNotification(picked);
-
-        // Staggered reveal sequence (matching web timing)
-        setTimeout(() => {
-          setVisible(true);
-          // Card entrance
-          Animated.parallel([
-            Animated.timing(overlayOpacity, { toValue: 1, duration: 400, useNativeDriver: true }),
-            Animated.timing(cardOpacity, { toValue: 1, duration: 500, useNativeDriver: true }),
-            Animated.spring(cardScale, { toValue: 1, friction: 8, useNativeDriver: true }),
-          ]).start();
-
-          // Stage 1: Badge slides in (400ms after card)
-          setTimeout(() => {
-            setAnimStage(1);
-            Animated.parallel([
-              Animated.timing(badgeOpacity, { toValue: 1, duration: 500, useNativeDriver: true }),
-              Animated.spring(badgeTranslateX, { toValue: 0, friction: 8, useNativeDriver: true }),
-            ]).start();
-          }, 400);
-
-          // Stage 2: Date fades in (1.5s after badge)
-          setTimeout(() => {
-            setAnimStage(2);
-            Animated.parallel([
-              Animated.timing(dateOpacity, { toValue: 1, duration: 600, useNativeDriver: true }),
-              Animated.timing(dateTranslateY, { toValue: 0, duration: 600, useNativeDriver: true }),
-            ]).start();
-          }, 1900);
-
-          // Stage 3: Title + actions reveal
-          setTimeout(() => {
-            setAnimStage(3);
-            Animated.parallel([
-              Animated.timing(titleOpacity, { toValue: 1, duration: 600, useNativeDriver: true }),
-              Animated.spring(titleTranslateY, { toValue: 0, friction: 8, useNativeDriver: true }),
-              Animated.timing(actionsOpacity, { toValue: 1, duration: 500, delay: 150, useNativeDriver: true }),
-              Animated.timing(actionsTranslateY, { toValue: 0, duration: 500, delay: 150, useNativeDriver: true }),
-            ]).start();
-
-            // Start auto-dismiss countdown
-            Animated.timing(progressWidth, { toValue: 0, duration: DISPLAY_DURATION, useNativeDriver: false }).start();
-            timerRef.current = setTimeout(dismiss, DISPLAY_DURATION);
-          }, 2600);
-        }, 1200);
-      } catch (err) {
-        console.error('LastWonNotification: Failed to fetch awards', err);
-      }
-    };
-
-    fetchWinners();
+      const cutoff = todayInEst();
+      const results = await Promise.all(CATEGORIES.map(async (cat): Promise<Note | null> => {
+        try {
+          let awards: any[] = [];
+          for (const days of LOOKBACK_DAYS) {
+            const from = new Date(today);
+            from.setDate(from.getDate() - days);
+            const res = await axiosInstance.get(`/v1/awards/past?type=${cat.type}&startDate=${toApiDate(from)}&endDate=${endDate}&jurisdictionId=${jurisdictionId}&intervalId=${cat.intervalId}`);
+            awards = (res.data || []).filter((a: any) => !a?.awardDate || a.awardDate <= cutoff);
+            if (awards.length > 0) break;
+          }
+          if (!awards.length) return null;
+          const award = awards[0];
+          if ((award.song && (award.song.removed || award.song.deletedAt)) || (award.user && (award.user.deleted || award.user.deletedAt))) return null;
+          if (cat.type === 'song' && award.song) {
+            const id = award.song.songId || award.targetId;
+            return {
+              category: cat, title: award.song.title || 'Unknown Song', artist: nameOf(award.song.artist) || 'Unknown Artist',
+              jurisdiction: award.jurisdiction?.name || 'Unknown', dateLabel: dateLabelFor(cat.key, award.awardDate),
+              date: cat.key === 'song-weekly' ? toWeeklyRange(award.awardDate) : toDisplayDate(award.awardDate), awardDate: award.awardDate,
+              targetId: id, image: buildUrl(award.song.artworkUrl) || buildUrl(award.song.artist?.photoUrl), songData: award.song,
+              route: { name: 'Song', params: { songId: id } },
+            };
+          }
+          if (cat.type === 'artist' && award.user) {
+            const id = award.user.userId || award.targetId;
+            return {
+              category: cat, title: nameOf(award.user) || award.user.username || 'Unknown Artist', artist: null,
+              jurisdiction: award.jurisdiction?.name || 'Unknown', dateLabel: dateLabelFor(cat.key, award.awardDate),
+              date: toDisplayDate(award.awardDate), awardDate: award.awardDate, targetId: id, image: buildUrl(award.user.photoUrl),
+              route: { name: 'Artist', params: { artistId: id } },
+            };
+          }
+          return null;
+        } catch { return null; }
+      }));
+      const valid = results.filter(Boolean) as Note[];
+      if (!valid.length) return;
+      const unseen = valid.filter((n) => !wasSeen(n));
+      const picked = pickNewest(unseen.length ? unseen : valid);
+      setNote(picked);
+      // Let the screen settle first.
+      timers.current.push(setTimeout(() => setQueued(picked), 1200));
+    })().catch((err) => console.error('LastWonNotification: Failed to fetch awards', err));
   }, [jurisdictionId]);
 
-  const handleVote = () => {
-    dismiss();
-    navigation.navigate('Vote');
-  };
+  // Wait its turn: reveal once Now Playing is closed.
+  useEffect(() => {
+    if (!queued || visible || isExpanded) return;
+    setQueued(null);
+    reveal(queued);
+  }, [queued, isExpanded, visible, reveal]);
 
-  const handleSecondary = () => {
+  const runClock = useCallback(() => {
+    stopClock();
+    runStart.current = Date.now();
+    const left = remaining.current;
+    progressAnim.current = Animated.timing(progress, { toValue: 0, duration: left, easing: Easing.linear, useNativeDriver: false });
+    progressAnim.current.start();
+    dismissTimer.current = setTimeout(dismiss, left);
+  }, [dismiss, stopClock, progress]);
+
+  useEffect(() => {
+    if (stage < 3) return undefined;
+    remaining.current = DISPLAY_DURATION;
+    progress.setValue(1);
+    runClock();
+    return stopClock;
+  }, [stage]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => () => { timers.current.forEach(clearTimeout); stopClock(); }, [stopClock]);
+
+  const pause = () => {
+    if (stage < 3) return;
+    remaining.current = Math.max(0, remaining.current - (Date.now() - runStart.current));
+    stopClock();
+  };
+  const resume = () => { if (stage >= 3) runClock(); };
+
+  if (!note || !visible) return null;
+  const cat = note.category;
+  const isArtist = cat.type === 'artist';
+
+  const vote = () => { dismiss(); openScreen('Vote'); };
+  const secondary = () => {
     dismiss();
-    if (notification?.songData) {
-      const song = notification.songData;
-      requestPlay({
-        type: 'song',
-        id: song.songId,
-        songId: song.songId,
-        url: getMediaUrl(song.fileUrl),
-        title: song.title,
-        artist: song.artist?.username || 'Unknown',
-        artwork: getMediaUrl(song.artworkUrl),
-      } as any);
-    } else if (notification?.navigateTo) {
-      navigation.navigate(notification.navigateTo.screen, notification.navigateTo.params);
+    if (note.songData) {
+      const s = note.songData;
+      requestPlay({ type: 'song', id: s.songId, songId: s.songId, url: buildUrl(s.fileUrl), fileUrl: buildUrl(s.fileUrl), title: s.title, artist: nameOf(s.artist) || 'Unknown', artwork: buildUrl(s.artworkUrl), artworkUrl: buildUrl(s.artworkUrl) } as any);
+    } else {
+      openScreen(note.route.name, note.route.params);
     }
   };
-
-  if (!notification || !visible) return null;
-
-  const cat = notification.category;
+  const openDetail = () => { dismiss(); openScreen(note.route.name, note.route.params); };
+  const bottom = lift + (currentMedia ? MINI_PLAYER_SPACE : 0) + 10;
+  const fade = (a: Animated.Value) => ({ opacity: a, transform: [{ translateY: a.interpolate({ inputRange: [0, 1], outputRange: [8, 0] }) }] });
 
   return (
-    <Modal transparent visible={visible} animationType="none" onRequestClose={dismiss}>
-      <Animated.View style={[s.overlay, { opacity: overlayOpacity }]}>
-        <Pressable style={s.overlayPress} onPress={dismiss}>
-          <Animated.View style={[s.card, { opacity: cardOpacity, transform: [{ scale: cardScale }] }]}>
-            {/* The artwork itself, blurred, behind the whole card — the same blend
-                as the vote awards cards — so the lower half carries the art's
-                colors instead of flat black. */}
-            {!!notification.image && (
-              <View style={StyleSheet.absoluteFill} pointerEvents="none">
-                <Image source={{ uri: notification.image }} style={StyleSheet.absoluteFill} blurRadius={40} />
-                <View style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(10,10,12,0.72)' }]} />
-              </View>
-            )}
-            <Pressable onPress={() => {}} /* prevent dismiss on card tap */>
-
-              {/* ── Hero artwork ── */}
-              <View style={s.hero}>
-                {notification.image ? (
-                  <Image source={{ uri: notification.image }} style={s.heroImg} />
-                ) : (
-                  <LinearGradient colors={['rgba(22,51,135,0.3)', 'rgba(78,168,245,0.1)']} style={s.heroPlaceholder} />
-                )}
-                <LinearGradient colors={['transparent', 'rgba(10,10,12,0.6)', 'rgba(10,10,12,0.95)']} locations={[0, 0.4, 1]} style={s.heroFade} />
-                <TouchableOpacity style={s.closeBtn} onPress={dismiss}>
-                  <CloseIcon />
-                </TouchableOpacity>
-              </View>
-
-              {/* ── Content ── */}
-              <View style={s.content}>
-                <UnisLogo width={80} height={40} style={s.logo} />
-
-                {/* Badge */}
-                <Animated.View style={[s.badge, { opacity: badgeOpacity, transform: [{ translateX: badgeTranslateX }] }]}>
-                  <Text style={s.badgeIcon}>{cat.icon}</Text>
-                  <Text style={s.badgeText}>{cat.badge}</Text>
-                </Animated.View>
-
-                {/* Date */}
-                <Animated.Text style={[s.date, { opacity: dateOpacity, transform: [{ translateY: dateTranslateY }] }]}>
-                  {notification.date}
-                </Animated.Text>
-
-                {/* Title + Artist */}
-                <Animated.View style={[s.titleBlock, { opacity: titleOpacity, transform: [{ translateY: titleTranslateY }] }]}>
-                  <Text style={s.title}>{notification.title}</Text>
-                  {notification.artist && <Text style={s.artist}>{notification.artist}</Text>}
-                </Animated.View>
-
-                {/* Jurisdiction */}
-                <Animated.View style={[s.jurBadge, { opacity: titleOpacity }]}>
-                  <Text style={s.jurText}>{notification.jurisdiction.toUpperCase()}</Text>
-                </Animated.View>
-
-                {/* Actions */}
-                <Animated.View style={[s.actions, { opacity: actionsOpacity, transform: [{ translateY: actionsTranslateY }] }]}>
-                  <TouchableOpacity style={s.btnPrimary} onPress={handleVote} activeOpacity={0.8}>
-                    <VoteIcon />
-                    <Text style={s.btnPrimaryText}>Vote Now</Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity style={s.btnSecondary} onPress={handleSecondary} activeOpacity={0.8}>
-                    <Text style={s.btnSecondaryText}>{cat.secondaryLabel}</Text>
-                  </TouchableOpacity>
-                </Animated.View>
-              </View>
-
-              {/* Progress bar */}
-              <View style={s.progressTrack}>
-                <Animated.View style={[s.progressFill, { width: progressWidth.interpolate({ inputRange: [0, 100], outputRange: ['0%', '100%'] }) }]} />
-              </View>
-
-            </Pressable>
-          </Animated.View>
+    <Animated.View
+      pointerEvents="box-none"
+      style={[styles.wrap, { bottom, opacity: slide, transform: [{ translateY: slide.interpolate({ inputRange: [0, 1], outputRange: [60, 0] }) }] }]}
+    >
+      <Pressable onPressIn={pause} onPressOut={resume} style={styles.card} accessibilityLabel={`${cat.badge}: ${note.title}`} accessibilityLiveRegion="polite">
+        {!!note.image && <Image source={{ uri: note.image }} blurRadius={30} style={[StyleSheet.absoluteFill, { opacity: 0.55 }]} />}
+        <View style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(7,9,15,0.55)' }]} />
+        <View style={styles.progressTrack}>
+          <Animated.View style={[styles.progressFill, { backgroundColor: t.primary, width: progress.interpolate({ inputRange: [0, 1], outputRange: ['0%', '100%'] }) }]} />
+        </View>
+        <Pressable onPress={dismiss} style={styles.close} hitSlop={8} accessibilityLabel="Dismiss">
+          <Svg width={16} height={16} viewBox="0 0 24 24" fill="none" stroke="#fff" strokeWidth={2.2} strokeLinecap="round"><Line x1={18} y1={6} x2={6} y2={18} /><Line x1={6} y1={6} x2={18} y2={18} /></Svg>
         </Pressable>
-      </Animated.View>
-    </Modal>
+        <View style={styles.body}>
+          <Pressable onPress={openDetail} accessibilityLabel={`Open ${note.title}`}>
+            {note.image ? <Image source={{ uri: note.image }} style={[styles.hero, isArtist && { borderRadius: 44 }]} />
+              : <View style={[styles.hero, styles.heroPh, isArtist && { borderRadius: 44 }]}><CrownIcon /></View>}
+          </Pressable>
+          <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+            <Animated.View style={[styles.tag, fade(badgeA)]}><CrownIcon /><Text style={styles.tagText}>{cat.badge}</Text></Animated.View>
+            <Animated.View style={fade(dateA)}>
+              <Text style={[styles.dateLabel, { color: rgba('#ffffff', 0.7) }]}>{note.dateLabel}</Text>
+              <Text style={styles.date}>{note.date}</Text>
+            </Animated.View>
+            <Animated.View style={fade(titleA)}>
+              <Text style={styles.title} numberOfLines={1}>{note.title}</Text>
+              {!!note.artist && <Text style={styles.artist} numberOfLines={1}>{note.artist}</Text>}
+              <Text style={styles.jur}>● {note.jurisdiction.toUpperCase()}</Text>
+            </Animated.View>
+          </View>
+        </View>
+        <Animated.View style={[styles.actions, fade(titleA)]} pointerEvents={stage >= 3 ? 'auto' : 'none'}>
+          <Pressable onPress={vote} style={[styles.primary, { backgroundColor: t.primary }]}>
+            <Svg width={16} height={16} viewBox="0 0 24 24" fill="none" stroke="#fff" strokeWidth={2.4} strokeLinecap="round" strokeLinejoin="round"><Path d="M22 11.08V12a10 10 0 1 1-5.93-9.14" /><Polyline points="22 4 12 14.01 9 11.01" /></Svg>
+            <Text style={styles.btnText}>Vote Now</Text>
+          </Pressable>
+          <Pressable onPress={secondary} style={styles.secondary}>
+            {isArtist
+              ? <Svg width={16} height={16} viewBox="0 0 24 24" fill="none" stroke="#fff" strokeWidth={2.2} strokeLinecap="round"><Circle cx={12} cy={8} r={4} /><Path d="M4 21c1.5-4 4.5-6 8-6s6.5 2 8 6" /></Svg>
+              : <Svg width={15} height={15} viewBox="0 0 24 24"><Path d="M7 4.5v15a1 1 0 0 0 1.5.86l12.5-7.5a1 1 0 0 0 0-1.72L8.5 3.64A1 1 0 0 0 7 4.5z" fill="#fff" /></Svg>}
+            <Text style={styles.btnText}>{cat.secondaryLabel}</Text>
+          </Pressable>
+        </Animated.View>
+      </Pressable>
+    </Animated.View>
   );
-};
+}
 
-const s = StyleSheet.create({
-  overlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.75)', justifyContent: 'center', alignItems: 'center' },
-  overlayPress: { flex: 1, width: '100%', justifyContent: 'center', alignItems: 'center' },
-
-  card: {
-    width: IS_SMALL ? '100%' : 420,
-    maxWidth: '92%',
-    maxHeight: '90%',
-    borderRadius: IS_SMALL ? 0 : 20,
-    overflow: 'hidden',
-    backgroundColor: C.bgCard,
-  },
-
-  // Hero
-  hero: { width: '100%', height: IS_SMALL ? 200 : 260, position: 'relative' },
-  heroImg: { width: '100%', height: '100%', resizeMode: 'cover' },
-  heroPlaceholder: { width: '100%', height: '100%' },
-  heroFade: { position: 'absolute', bottom: 0, left: 0, right: 0, height: '70%' },
-  closeBtn: { position: 'absolute', top: 16, right: 16, width: 36, height: 36, borderRadius: 18, backgroundColor: 'rgba(0,0,0,0.5)', borderWidth: 1, borderColor: 'rgba(255,255,255,0.12)', justifyContent: 'center', alignItems: 'center' },
-
-  // Content
-  content: { paddingHorizontal: IS_SMALL ? 24 : 32, paddingBottom: 32, marginTop: -40 },
-  logo: { marginBottom: 20 },
-
-  // Badge
-  badge: { flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: 'rgba(78,168,245,0.12)', borderWidth: 1, borderColor: 'rgba(78,168,245,0.25)', borderRadius: 40, paddingVertical: 8, paddingHorizontal: 18, alignSelf: 'flex-start', marginBottom: 12 },
-  badgeIcon: { fontSize: 14 },
-  badgeText: { fontSize: 12, fontWeight: '700', letterSpacing: 1, textTransform: 'uppercase', color: '#6ab8ff' },
-
-  // Date
-  date: { fontSize: 14, fontWeight: '500', color: C.textTertiary, marginBottom: 10 },
-
-  // Title block
-  titleBlock: { marginBottom: 14 },
-  title: { fontSize: IS_SMALL ? 34 : 42, fontWeight: '900', color: C.textPrimary, letterSpacing: -1, lineHeight: IS_SMALL ? 38 : 46, marginBottom: 6 },
-  artist: { fontSize: IS_SMALL ? 18 : 20, fontWeight: '700', color: C.accentBlue, letterSpacing: -0.3 },
-
-  // Jurisdiction
-  jurBadge: { backgroundColor: 'rgba(255,255,255,0.06)', borderWidth: 1, borderColor: 'rgba(255,255,255,0.08)', borderRadius: 6, paddingVertical: 6, paddingHorizontal: 16, alignSelf: 'flex-start', marginBottom: 24 },
-  jurText: { fontSize: 11, fontWeight: '700', letterSpacing: 1.5, color: C.textSecondary },
-
-  // Actions
-  actions: { gap: 10 },
-  btnPrimary: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 10, backgroundColor: C.unisBlue, borderRadius: 14, paddingVertical: 16, paddingHorizontal: 28 },
-  btnPrimaryText: { color: '#fff', fontSize: 15, fontWeight: '700', letterSpacing: 0.3 },
-  btnSecondary: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 10, borderWidth: 1, borderColor: 'rgba(255,255,255,0.1)', backgroundColor: 'rgba(255,255,255,0.04)', borderRadius: 14, paddingVertical: 16, paddingHorizontal: 28 },
-  btnSecondaryText: { color: 'rgba(255,255,255,0.75)', fontSize: 15, fontWeight: '600' },
-
-  // Progress
-  progressTrack: { height: 3, backgroundColor: 'rgba(255,255,255,0.04)' },
-  progressFill: { height: '100%', backgroundColor: C.accentBlue },
+const styles = StyleSheet.create({
+  wrap: { position: 'absolute', left: 12, right: 12, zIndex: 50 },
+  card: { borderRadius: 22, overflow: 'hidden', backgroundColor: '#11141f', borderWidth: 1, borderColor: 'rgba(255,255,255,0.12)', padding: 14, gap: 12, shadowColor: '#000', shadowOpacity: 0.5, shadowRadius: 20, shadowOffset: { width: 0, height: 10 }, elevation: 12 },
+  progressTrack: { position: 'absolute', top: 0, left: 0, right: 0, height: 3, backgroundColor: 'rgba(255,255,255,0.1)' },
+  progressFill: { height: '100%' },
+  close: { position: 'absolute', top: 10, right: 10, width: 30, height: 30, borderRadius: 15, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(0,0,0,0.35)', zIndex: 2 },
+  body: { flexDirection: 'row', alignItems: 'center', gap: 14, paddingRight: 28 },
+  hero: { width: 88, height: 88, borderRadius: 14 },
+  heroPh: { alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(255,255,255,0.08)' },
+  tag: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  tagText: { color: '#f5c451', fontSize: 12.5, fontWeight: '900', letterSpacing: 0.6, textTransform: 'uppercase' },
+  dateLabel: { fontSize: 10.5, fontWeight: '800', letterSpacing: 1 },
+  date: { color: '#fff', fontSize: 12.5, fontWeight: '600' },
+  title: { color: '#fff', fontSize: 22, fontFamily: SERIF, fontStyle: 'italic' },
+  artist: { color: 'rgba(255,255,255,0.8)', fontSize: 13.5 },
+  jur: { color: 'rgba(255,255,255,0.6)', fontSize: 10.5, fontWeight: '800', letterSpacing: 1, marginTop: 2 },
+  actions: { flexDirection: 'row', gap: 10 },
+  primary: { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 7, height: 44, borderRadius: 22 },
+  secondary: { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 7, height: 44, borderRadius: 22, backgroundColor: 'rgba(255,255,255,0.12)' },
+  btnText: { color: '#fff', fontSize: 14.5, fontWeight: '800' },
 });
-
-export default LastWonNotification;

@@ -1,754 +1,660 @@
-// src/screens/SongScreen.tsx
-// ─────────────────────────────────────────────────────────────────────────────
-// 1:1 port of web songPage.jsx. Brought fully up to date with the web page:
-//   • Theme-aware — brand surfaces derive from useAuth().theme via THEME_HEX
-//     (mirrors web `--unis-primary`), replacing the old hardcoded #163387/#4a8fe7.
-//   • Play button routes through requestPlay → PlayChoiceModal (never bypasses
-//     the queue-choice modal) and mirrors the player's true state for THIS song:
-//     shows Pause when this song is playing and toggles play/pause directly.
-//   • Play counting lives in the Player only (15s / 25% gate, source, playId).
-//     This screen used to POST /play itself, which beat the Player's gated call
-//     to the cooldown and credited skips — removed, as on web.
-//   • Removed songs show the "stays in the winners history" message.
-//   • Subgenre / mood chips open the browse shelves; language in Song Details.
-//   • Recommended row + ad space above comments; toasts instead of alerts;
-//     a first like shows the "+1 Like counted" points pill.
-//   • "Don't Play" persists to /v1/playlists/blocked-songs (was a stub alert).
-//   • Report opens the report form; Lyrics editing opens the real LyricsWizard
-//     (was a stub alert).
-//   • Secondary actions match web exactly: Don't Play · Report · Copy Link.
-//     (Follow lives in the sidebar artist card, as on web.)
-//   • buildUrl for every media URL; genreId carried into the vote nominee.
-// ─────────────────────────────────────────────────────────────────────────────
-
-import React, { useState, useEffect, useRef } from 'react';
-import {
-  View,
-  Text,
-  StyleSheet,
-  ScrollView,
-  TouchableOpacity,
-  Image,
-  ImageBackground,
-  ActivityIndicator,
-  Dimensions,
-  Alert,
-  Animated,
-  Linking,
-} from 'react-native';
+// src/screens/SongScreen.tsx — mobile port of web src/songPage.jsx ("poster front").
+//
+//   • The artwork runs edge to edge and melts into a colour taken from it;
+//     the screen takes that colour, darkened so it never glows.
+//   • Over the art: "#3 in Harlem this week" (or just the area), the title,
+//     the artist, duration · plays · when, genre, subgenre and mood chips.
+//   • Actions: Like, Share (link, Unis Code, picture; Poster on your own song),
+//     ⋯ (Don't play, Report) on the left, Play on the right in your theme.
+//   • Vote is a full-width card. Then: "From the album …", lyrics (they move
+//     with the song while it plays, and a tap jumps there), About the song,
+//     Day ones, song details, the artist as a photo card with Follow, the
+//     artist's photos, Recommended, one ad, comments.
+//   • While this song plays its glow breathes with the drums, and a motion
+//     cover (if the artist added one) plays on the poster.
+//   • The bar that follows you: art, title, like, Vote and (once the page's
+//     own Play has scrolled away) Play.
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { Animated, Image, Linking, Pressable, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
-import { useRoute, useNavigation } from '@react-navigation/native';
-import { Heart, FileText } from 'lucide-react-native';
-import * as ExpoClipboard from 'expo-clipboard';
-
+import { useNavigation, useRoute } from '@react-navigation/native';
+import Svg, { Path } from 'react-native-svg';
+import { ArrowLeft, Ban, Check, ChevronRight, Ellipsis, FileText, Flag, Heart, Mic, Share2, TrendingUp } from 'lucide-react-native';
 import { useAuth } from '../context/AuthContext';
 import { usePlayer } from '../context/PlayerContext';
+import { useFeedback, errorMessage } from '../context/FeedbackContext';
+import { useReward } from '../context/RewardContext';
 import axiosInstance from '../services/axiosInstance';
 import { buildUrl } from '../utils/buildUrl';
-import { getThemeHex } from '../theme/unisTheme';
+import { nameOf } from '../utils/displayName';
+import { useTaxonomy } from '../utils/taxonomy';
+import { fetchStandings } from '../utils/standings';
+import { parseLrc } from '../utils/lrc';
+import { usePulseSpot, pulseValue } from '../utils/lightPulse';
+import { useMotionCover } from '../utils/motionCover';
+import { openShareSheet } from '../utils/shareCode';
+import { emitAppEvent } from '../utils/appEvents';
+import { webUrl } from '../config/links';
+import { openScreen } from '../navigation/navigationRef';
+import { useUnisTheme, mix } from '../theme/unisTheme';
+import { useBottomBarLift } from '../utils/bottomBar';
+import useArtworkPalette from '../hooks/useArtworkPalette';
+import { VoteIcon } from '../icons/UnisIcons';
+import UnisLoader from '../components/UnisLoader';
+import AdSlot from '../components/AdSlot';
 import VotingWizard from '../components/VotingWizard';
 import CommentSection from '../components/Commentsection';
 import LyricsWizard from '../components/LyricsWizard';
 import RecommendedSongs from '../components/RecommendedSongs';
-import AdSlot from '../components/AdSlot';
-import { useFeedback, errorMessage } from '../context/FeedbackContext';
-import { useReward } from '../context/RewardContext';
-import { useTaxonomy } from '../utils/taxonomy';
-import { webUrl } from '../config/links';
+import LyricsLines from '../components/LyricsLines';
+import MotionCover from '../components/MotionCover';
+import DayOnes from '../components/DayOnes';
+import SongReleaseLink from '../components/SongReleaseLink';
+import PhotoLightbox from '../components/PhotoLightbox';
+import FollowBar, { useFollowBar } from '../components/FollowBar';
+import { Eq } from '../components/feed/FeedSections';
+import Sheet from '../components/ui/Sheet';
 
-const { width: SCREEN_WIDTH } = Dimensions.get('window');
-const IS_MOBILE = SCREEN_WIDTH < 768;
-const ARTWORK_SIZE = IS_MOBILE ? Math.min(SCREEN_WIDTH - 64, 260) : 220;
+const PlayG: React.FC<{ size?: number }> = ({ size = 24 }) => (
+  <Svg width={size} height={size} viewBox="0 0 24 24" style={{ marginLeft: 2 }}><Path d="M8 5v14l11-7z" fill="#fff" /></Svg>
+);
+const PauseG: React.FC<{ size?: number }> = ({ size = 24 }) => (
+  <Svg width={size} height={size} viewBox="0 0 24 24"><Path d="M6 5h4v14H6zM14 5h4v14h-4z" fill="#fff" /></Svg>
+);
 
-// The app's standard "no artwork" image (same file the web song page uses).
-const FALLBACK_ARTWORK = require('../../assets/theQuiet.jpg');
-
-// ─── Theme — the shared palette (src/theme/unisTheme.ts) ──────────────────────
-// color-mix(in srgb, primary N%, transparent) has no RN equivalent — approximate
-// the web page's translucent accent surfaces (accent-blue-dim ≈ 18%) with rgba.
-const hexToRgba = (hex: string, alpha: number): string => {
-  const h = hex.replace('#', '');
-  const r = parseInt(h.substring(0, 2), 16);
-  const g = parseInt(h.substring(2, 4), 16);
-  const b = parseInt(h.substring(4, 6), 16);
-  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+const formatDuration = (seconds?: number | null) => {
+  if (!seconds) return '--:--';
+  return `${Math.floor(seconds / 60)}:${Math.floor(seconds % 60).toString().padStart(2, '0')}`;
+};
+const formatDate = (dateString?: string) => {
+  if (!dateString) return '';
+  const date = new Date(dateString);
+  const diffDays = Math.floor((Date.now() - date.getTime()) / 86400000);
+  if (diffDays === 0) return 'Today';
+  if (diffDays === 1) return 'Yesterday';
+  if (diffDays < 7) return `${diffDays}d ago`;
+  if (diffDays < 30) return `${Math.floor(diffDays / 7)}w ago`;
+  return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+};
+const formatNumber = (num?: number) => {
+  if (!num) return '0';
+  if (num >= 1000000) return `${(num / 1000000).toFixed(1)}M`;
+  if (num >= 1000) return `${(num / 1000).toFixed(1)}K`;
+  return num.toLocaleString();
 };
 
-// ─── Neutral tokens (constant across themes — same decision as the web scss,
-//     where only --unis-primary is themed) ──────────────────────────────────
-const C = {
-  bgPrimary: '#0d0f14',
-  bgSecondary: '#141720',
-  bgTertiary: '#1a1d28',
-  bgSurface: 'rgba(255,255,255,0.03)',
-  textPrimary: '#e8e6e1',
-  textSecondary: '#9a978f',
-  textTertiary: '#5f5d58',
-  accentRed: '#e24b4b',
-  accentGreen: '#4ecf7a',
-  borderDefault: 'rgba(255,255,255,0.06)',
-  borderHover: 'rgba(255,255,255,0.12)',
-};
-
-interface Song {
-  id: string;
-  title: string;
-  artist: string;
-  artistId: string;
-  artistPhoto: string | null;
-  jurisdiction: string;
-  genre: string;
-  genreId: string | null; // ★ real UUID so votes never depend on name lookup
-  artwork: string;
-  url: string | null;
-  description: string;
-  playCount: number;
-  playsToday: number;
-  score: number;
-  explicit: boolean;
-  lyrics: string;
-  credits: { producer: string; writer: string; mix: string };
-  duration: number | null;
-  createdAt: string;
-  subgenres: { subgenreId: string; name: string; slug: string }[];
-  moods: { moodId: string; name: string; slug: string }[];
-  language: string | null;
-}
-
-const artSrc = (a: any) => (typeof a === 'number' ? a : { uri: a });
-
-const SongScreen: React.FC = () => {
+export default function SongScreen() {
   const route = useRoute<any>();
-  const navigation = useNavigation<any>();
-  const songId = route.params?.songId;
-
-  const { user, theme } = useAuth();
-  const userId = user?.userId ?? null;
-
-  // Player sync: read isPlaying + currentMedia + togglePlayPause so the hero
-  // button can mirror the player's true state for THIS exact song.
-  const { requestPlay, currentMedia, isPlaying, togglePlayPause, blockedSongIds, blockSong, unblockSong } = usePlayer();
+  const nav = useNavigation<any>();
+  const songId: string = route.params?.songId;
+  const t = useUnisTheme();
+  const { width } = useWindowDimensions();
+  const lift = useBottomBarLift();
+  const { requestPlay, currentMedia, isPlaying, togglePlayPause, seekTo, clock, isExpanded } = usePlayer();
+  const { user } = useAuth();
+  const { taxonomy } = useTaxonomy() as any;
+  const userId = user?.userId;
   const feedback = useFeedback();
   const { showReward } = useReward();
-  const { taxonomy } = useTaxonomy();
-  // The app always has a session, so this only fires if one expired mid-visit.
-  const askToLogIn = (what: string) => feedback.info(`Log in to ${what}`);
 
-  const accent = getThemeHex(theme);
-  const accentDim = hexToRgba(accent, 0.15);
-
-  const [song, setSong] = useState<Song | null>(null);
+  const [song, setSong] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [isLiked, setIsLiked] = useState(false);
-  const [likeCount, setLikeCount] = useState(0);
-  const [isFollowing, setIsFollowing] = useState(false);
-  const isBlocked = !!song?.id && blockedSongIds.has(song.id);
-  const [copySuccess, setCopySuccess] = useState(false);
   const [showVotingWizard, setShowVotingWizard] = useState(false);
   const [selectedNominee, setSelectedNominee] = useState<any>(null);
+  const [isFollowing, setIsFollowing] = useState(false);
   const [showLyricsWizard, setShowLyricsWizard] = useState(false);
-  const fadeAnim = useRef(new Animated.Value(0)).current;
+  const [isLiked, setIsLiked] = useState(false);
+  const [likeCount, setLikeCount] = useState(0);
+  const [isBlocked, setIsBlocked] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [lyricsOpen, setLyricsOpen] = useState(false);
+  const [artistPhotos, setArtistPhotos] = useState<any[]>([]);
+  const [photoIndex, setPhotoIndex] = useState<number | null>(null);
+  const [standing, setStanding] = useState<{ rank: number; when: string } | null>(null);
+  const [motionShown, setMotionShown] = useState(false);
+  const timedLyrics = useMemo(() => parseLrc(song?.syncedLyrics), [song?.syncedLyrics]);
+  const bar = useFollowBar();
+  const palette = useArtworkPalette(song?.artwork || null);
 
-  const formatDuration = (seconds: number | null) => {
-    if (!seconds) return '--:--';
-    const m = Math.floor(seconds / 60);
-    const s = Math.floor(seconds % 60);
-    return `${m}:${s.toString().padStart(2, '0')}`;
-  };
-
-  const formatDate = (dateString: string) => {
-    if (!dateString) return '';
-    const date = new Date(dateString);
-    const now = new Date();
-    const diffDays = Math.floor((now.getTime() - date.getTime()) / (1000 * 60 * 60 * 24));
-    if (diffDays === 0) return 'Today';
-    if (diffDays === 1) return 'Yesterday';
-    if (diffDays < 7) return `${diffDays}d ago`;
-    if (diffDays < 30) return `${Math.floor(diffDays / 7)}w ago`;
-    return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-  };
-
-  const formatNumber = (num: number) => {
-    if (!num) return '0';
-    if (num >= 1000000) return `${(num / 1000000).toFixed(1)}M`;
-    if (num >= 1000) return `${(num / 1000).toFixed(1)}K`;
-    return num.toLocaleString();
-  };
-
-  // ── Data fetching — song + like status + like count in parallel (matches web) ──
-  useEffect(() => {
+  const load = useCallback(async () => {
     if (!songId) return;
-    let active = true;
-    const fetchAll = async () => {
-      setLoading(true);
-      setError('');
-      try {
-        const likedUrl = userId
-          ? `/v1/media/song/${songId}/is-liked?userId=${userId}`
-          : `/v1/media/song/${songId}/is-liked`;
-
-        const [songRes, likedRes, likeCountRes] = await Promise.all([
-          axiosInstance.get(`/v1/media/song/${songId}`),
-          axiosInstance.get(likedUrl).catch(() => ({ data: { isLiked: false } })),
-          axiosInstance.get(`/v1/media/song/${songId}/likes/count`).catch(() => ({ data: { count: 0 } })),
-        ]);
-        if (!active) return;
-
-        const d = songRes.data;
-
-        // A removed song keeps its place in award history, so links to it
-        // still arrive here. It can't be played, liked or commented on.
-        if (d.removed) {
-          setSong(null);
-          setError(`"${d.title}" was removed from Unis. It stays in the winners history, but it can't be played anymore.`);
-          return;
-        }
-
-        const normalized: Song = {
-          id: d.songId,
-          title: d.title,
-          artist: d.artist?.username || 'Unknown',
-          artistId: d.artist?.userId || '',
-          artistPhoto: buildUrl(d.artist?.photoUrl) || null,
-          jurisdiction: d.jurisdiction?.name || 'Unknown',
-          genre: d.genre?.name || 'Unknown',
-          genreId: d.genre?.genreId || null,
-          artwork: buildUrl(d.artworkUrl) || FALLBACK_ARTWORK,
-          url: buildUrl(d.fileUrl) || null,
-          description: d.description || 'No description available',
-          playCount: d.playCount || 0,
-          playsToday: d.playsToday || 0,
-          score: d.score || 0,
-          explicit: d.explicit || false,
-          lyrics: d.lyrics || '',
-          credits: { producer: 'N/A', writer: 'N/A', mix: 'N/A' },
-          duration: d.duration ? Math.round(d.duration / 1000) : null,
-          createdAt: d.createdAt || '',
-          subgenres: [d.primarySubgenre, d.secondarySubgenre].filter(Boolean),
-          moods: [d.primaryMood, d.secondaryMood].filter(Boolean),
-          language: d.language || null,
-        };
-
-        setSong(normalized);
-        setIsLiked(likedRes.data.isLiked || false);
-        setLikeCount(likeCountRes.data.count || 0);
-        Animated.timing(fadeAnim, { toValue: 1, duration: 500, useNativeDriver: true }).start();
-      } catch (err: any) {
-        console.error('Failed to load song:', err);
-        if (active) setError(err?.response?.status === 404 ? 'Song not found' : 'Failed to load song details');
-      } finally {
-        if (active) setLoading(false);
+    setLoading(true);
+    setError('');
+    try {
+      const likedUrl = userId ? `/v1/media/song/${songId}/is-liked?userId=${userId}` : `/v1/media/song/${songId}/is-liked`;
+      const [songRes, likedRes, likeCountRes]: any[] = await Promise.all([
+        axiosInstance.get(`/v1/media/song/${songId}`),
+        axiosInstance.get(likedUrl).catch(() => ({ data: { isLiked: false } })),
+        axiosInstance.get(`/v1/media/song/${songId}/likes/count`).catch(() => ({ data: { count: 0 } })),
+      ]);
+      const d = songRes.data;
+      if (d.removed) {
+        setSong(null);
+        setError(`"${d.title}" was removed from Unis. It stays in the winners history, but it can't be played anymore.`);
+        return;
       }
-    };
-    fetchAll();
-    return () => { active = false; };
+      setSong({
+        id: d.songId,
+        title: d.title,
+        artist: nameOf(d.artist),
+        artistId: d.artist?.userId,
+        artistPhoto: buildUrl(d.artist?.photoUrl) || null,
+        jurisdiction: d.jurisdiction?.name || 'Unknown',
+        jurisdictionId: d.jurisdiction?.jurisdictionId || null,
+        artwork: buildUrl(d.artworkUrl) || null,
+        url: buildUrl(d.fileUrl) || null,
+        description: d.description || '',
+        playCount: d.playCount || 0,
+        playsToday: d.playsToday || 0,
+        explicit: d.explicit || false,
+        lyrics: d.lyrics || '',
+        syncedLyrics: d.syncedLyrics || '',
+        duration: d.duration ? Math.round(d.duration / 1000) : null,
+        createdAt: d.createdAt,
+        genre: d.genre?.name || 'Unknown',
+        genreId: d.genre?.genreId || null,
+        subgenres: [d.primarySubgenre, d.secondarySubgenre].filter(Boolean),
+        moods: [d.primaryMood, d.secondaryMood].filter(Boolean),
+        language: d.language || null,
+        releaseId: d.releaseId || null,
+        trackNumber: d.trackNumber || null,
+      });
+      setIsLiked(likedRes.data?.isLiked || false);
+      setLikeCount(likeCountRes.data?.count || 0);
+      setLyricsOpen(false);
+    } catch (err: any) {
+      console.error('Failed to load song:', err?.message || err);
+      setError(err?.response?.status === 404 ? 'Song not found' : 'Failed to load song details');
+    } finally {
+      setLoading(false);
+    }
   }, [songId, userId]);
+  useEffect(() => { load(); }, [load]);
 
-  // Play counting lives in the Player only (15s / 25% gate, source, playId).
-  // The Don't Play state comes from the Player's blocked-songs list.
-
-  // Refresh only lyrics/description after the wizard saves (matches web fetchSongData).
-  const refreshSong = async () => {
+  const refreshLyrics = async () => {
     try {
       const res = await axiosInstance.get(`/v1/media/song/${songId}`);
-      const d = res.data;
-      setSong(prev => prev ? { ...prev, lyrics: d.lyrics || '', description: d.description || prev.description } : prev);
+      setSong((prev: any) => ({ ...prev, lyrics: res.data.lyrics || '', syncedLyrics: res.data.syncedLyrics || '', description: res.data.description || prev.description }));
     } catch (err) { console.error('Failed to refresh song:', err); }
   };
 
-  // ── Player sync for THIS song (mirrors web) ──
-  const isThisSongLoaded =
-    !!currentMedia && !!song &&
-    (currentMedia.id === song.id || currentMedia.songId === song.id);
+  useEffect(() => {
+    if (!song?.artistId || !userId || song.artistId === userId) { setIsFollowing(false); return undefined; }
+    let active = true;
+    axiosInstance.get(`/v1/users/${song.artistId}/is-following`)
+      .then((res) => { if (active) setIsFollowing(!!res.data?.isFollowing); })
+      .catch((err) => console.error('Failed to load follow status:', err?.message));
+    return () => { active = false; };
+  }, [song?.artistId, userId]);
+
+  useEffect(() => {
+    if (!song?.id || !song.jurisdictionId) { setStanding(null); return undefined; }
+    let active = true;
+    fetchStandings({ type: 'song', jurisdictionId: song.jurisdictionId, genre: 'all', period: 'weekly', limit: 50 })
+      .then((board) => {
+        if (!active) return;
+        const entry = board.entries.find((e) => e.id === song.id);
+        setStanding(entry ? { rank: entry.rank, when: board.state === 'LIVE' ? 'this week' : 'last week' } : null);
+      })
+      .catch(() => { if (active) setStanding(null); });
+    return () => { active = false; };
+  }, [song?.id, song?.jurisdictionId]);
+
+  useEffect(() => {
+    setPhotoIndex(null);
+    if (!song?.artistId) { setArtistPhotos([]); return undefined; }
+    let active = true;
+    axiosInstance.get(`/v1/users/${song.artistId}/photos`)
+      .then((res) => { if (active) setArtistPhotos(Array.isArray(res.data?.photos) ? res.data.photos : []); })
+      .catch(() => { if (active) setArtistPhotos([]); });
+    return () => { active = false; };
+  }, [song?.artistId]);
+
+  useEffect(() => {
+    if (!song?.id || !userId) { setIsBlocked(false); return undefined; }
+    let active = true;
+    axiosInstance.get('/v1/playlists/blocked-songs')
+      .then((res) => { if (active) setIsBlocked((res.data || []).some((b: any) => b.songId === song.id)); })
+      .catch((err) => console.error('Failed to load do-not-play status:', err?.message));
+    return () => { active = false; };
+  }, [song?.id, userId]);
+
+  const isThisSongLoaded = !!currentMedia && !!song && (currentMedia.id === song.id || currentMedia.songId === song.id);
   const isThisSongPlaying = isThisSongLoaded && isPlaying;
+  usePulseSpot(isThisSongPlaying);
+  const motionCover = useMotionCover(song?.id || null);
 
   const handlePlay = () => {
-    if (!song?.url) { feedback.error('This song isn\u2019t available to play right now.'); return; }
-    requestPlay({
-      id: song.id,
-      songId: song.id,
-      type: 'song',
-      title: song.title,
-      artist: song.artist,
-      artistId: song.artistId,
-      url: song.url,
-      artwork: typeof song.artwork === 'string' ? song.artwork : undefined,
-      jurisdiction: song.jurisdiction,
-    } as any);
+    if (!song) return;
+    requestPlay({ id: song.id, songId: song.id, type: 'song', url: song.url, title: song.title, artist: song.artist, artistId: song.artistId, artwork: song.artwork, jurisdiction: song.jurisdiction } as any);
   };
-
-  const handleHeroPlayClick = () => {
-    if (isThisSongLoaded) togglePlayPause();
-    else handlePlay();
-  };
+  const handleHeroPlay = () => (isThisSongLoaded ? togglePlayPause() : handlePlay());
 
   const handleVote = () => {
-    if (!song) return;
     setSelectedNominee({
-      id: song.id,
-      name: song.title,
-      type: 'song',
-      jurisdiction: song.jurisdiction,
-      genreId: song.genreId, // ★ real UUID beats name-derived lookup in the wizard
-      artwork: typeof song.artwork === 'string' ? song.artwork : undefined,
-      artworkUrl: typeof song.artwork === 'string' ? song.artwork : undefined,
+      id: song.id, name: song.title, type: 'song', artistName: song.artist, jurisdiction: song.jurisdiction,
+      jurisdictionId: song.jurisdictionId, genreId: song.genreId, artwork: song.artwork, artworkUrl: song.artwork,
     });
     setShowVotingWizard(true);
   };
 
   const handleLike = async () => {
-    if (!userId) { askToLogIn('like songs'); return; }
-    if (!song?.id) return;
-    const name = `\u201C${song.title}\u201D`;
+    if (!userId || !song?.id) return;
+    const name = `“${song.title}”`;
     try {
       if (isLiked) {
         const res = await axiosInstance.delete(`/v1/media/song/${song.id}/like?userId=${userId}`);
         if (res.data.success) {
           setIsLiked(false); setLikeCount((p) => Math.max(0, p - 1));
           feedback.info(`Removed ${name} from your likes`, { id: 'song-like' });
-        } else {
-          feedback.error("Couldn't remove your like. Try again.");
-        }
+        } else feedback.error("Couldn't remove your like. Try again.");
       } else {
         const res = await axiosInstance.post(`/v1/media/song/${song.id}/like?userId=${userId}`);
         if (res.data.success) {
           setIsLiked(true); setLikeCount((p) => p + 1);
-          // First like on a track pays a point — the points pill confirms it.
-          // A re-like pays nothing, so it gets a toast instead.
           const earned = res.data.pointsAwarded;
-          if (earned === undefined || earned > 0) {
-            showReward({ points: earned || 1, label: 'Like counted', type: 'like', anchor: 'player' });
-          } else {
-            feedback.success(`Liked ${name}`, { id: 'song-like' });
-          }
-        } else {
-          feedback.error("Couldn't like this song. Try again.");
-        }
+          if (earned === undefined || earned > 0) showReward({ points: earned || 1, label: 'Like counted', type: 'like', anchor: 'player' });
+          else feedback.success(`Liked ${name}`, { id: 'song-like' });
+        } else feedback.error("Couldn't like this song. Try again.");
       }
     } catch (err) {
-      console.error('Failed to toggle like:', err);
       feedback.error(errorMessage(err, isLiked ? "Couldn't remove your like. Try again." : "Couldn't like this song. Try again."));
     }
   };
 
   const handleFollow = async () => {
-    if (!userId) { askToLogIn('follow artists'); return; }
-    if (!song?.artistId) return;
-    const newStatus = !isFollowing;
-    const who = song.artist || 'this artist';
-    setIsFollowing(newStatus);
+    if (!userId) return;
+    const next = !isFollowing;
+    const who = song?.artist || 'this artist';
+    setIsFollowing(next);
     try {
-      if (newStatus) await axiosInstance.post(`/v1/users/${song.artistId}/follow`);
+      if (next) await axiosInstance.post(`/v1/users/${song.artistId}/follow`);
       else await axiosInstance.delete(`/v1/users/${song.artistId}/follow`);
-      feedback.success(newStatus ? `Following ${who}` : `Unfollowed ${who}`, { id: 'song-follow' });
+      feedback.success(next ? `Following ${who}` : `Unfollowed ${who}`, { id: 'song-follow' });
     } catch (err) {
-      console.error('Failed to toggle follow:', err);
-      setIsFollowing(!newStatus);
-      feedback.error(errorMessage(err, newStatus ? `Couldn't follow ${who}. Try again.` : `Couldn't unfollow ${who}. Try again.`));
+      setIsFollowing(!next);
+      feedback.error(errorMessage(err, next ? `Couldn't follow ${who}. Try again.` : `Couldn't unfollow ${who}. Try again.`));
     }
   };
 
-  // ── "Don't Play" — persists to the blocked_songs backend via the Player,
-  //    which skips blocked tracks during queue playback. ──
   const handleDontPlay = async () => {
-    if (!userId) { askToLogIn('manage your Don\u2019t Play list'); return; }
-    if (!song?.id) return;
+    setMoreOpen(false);
+    if (!userId || !song?.id) return;
     try {
       if (isBlocked) {
-        await unblockSong(song.id);
-        feedback.success(`\u201C${song.title}\u201D can play again in your queue`);
+        await axiosInstance.delete(`/v1/playlists/blocked-songs/${song.id}`);
+        setIsBlocked(false);
+        feedback.success(`“${song.title}” can play again in your queue`);
       } else {
-        await blockSong(song.id);
-        feedback.success(`Added \u201C${song.title}\u201D to Don\u2019t Play \u2014 your queue will skip it`);
+        await axiosInstance.post('/v1/playlists/blocked-songs', { songId: song.id });
+        setIsBlocked(true);
+        feedback.success(`Added “${song.title}” to Don’t Play — your queue will skip it`);
       }
+      emitAppEvent('blocked-songs-changed');
     } catch (err) {
-      console.error('Failed to toggle do-not-play:', err);
-      feedback.error(errorMessage(err, "Couldn't update your Don\u2019t Play list. Try again."));
+      feedback.error(errorMessage(err, 'Couldn’t update your Don’t Play list. Try again.'));
     }
   };
-
-  // ── Report — opens the infringement form with this song's URL pre-filled. ──
   const handleReport = () => {
-    if (!song?.id) return;
-    const songUrl = webUrl(`/song/${song.id}`);
-    Linking.openURL(webUrl(`/report?url=${encodeURIComponent(songUrl)}`))
-      .catch(err => console.error('Failed to open report form:', err));
+    setMoreOpen(false);
+    Linking.openURL(webUrl(`/report?url=${encodeURIComponent(webUrl(`/song/${songId}`))}`)).catch(() => {});
   };
+  const handleShare = () => openShareSheet({
+    kind: 'song', id: songId, title: song.title, subtitle: song.artist, artUrl: song.artwork || null,
+    canPoster: !!userId && String(userId) === String(song.artistId),
+  });
+  const openArtist = () => { if (song?.artistId) openScreen('Artist', { artistId: song.artistId }); };
+  const goBack = () => (nav.canGoBack() ? nav.goBack() : openScreen('HomeMain'));
 
-  const handleCopyLink = async () => {
-    try {
-      await ExpoClipboard.setStringAsync(webUrl(`/song/${song?.id}`));
-      setCopySuccess(true);
-      setTimeout(() => setCopySuccess(false), 2000);
-      feedback.success('Link copied', { id: 'copy-link' });
-    } catch (err) {
-      console.error('Failed to copy link:', err);
-      feedback.info(`Copy this link: ${webUrl(`/song/${song?.id}`)}`);
-    }
-  };
-
-  const handleArtistClick = () => { if (song?.artistId) navigation.navigate('Artist', { artistId: song.artistId }); };
-  const handleJurisdictionClick = () => { if (song?.jurisdiction) navigation.navigate('Jurisdiction', { jurisdictionName: song.jurisdiction }); };
-
-  const isOwner = !!userId && song?.artistId === userId;
-
-  // ── Loading / Error ──
   if (loading) {
-    return (
-      <View style={s.loadingWrap}>
-        <ActivityIndicator size="large" color={accent} />
-        <Text style={s.loadingText}>Loading song...</Text>
-      </View>
-    );
+    return <View style={[styles.root, styles.center]}><UnisLoader label="Loading song..." /></View>;
   }
   if (error || !song) {
     return (
-      <View style={s.loadingWrap}>
-        <Text style={s.errorText}>{error || 'Song not found'}</Text>
-        <TouchableOpacity onPress={() => navigation.goBack()} style={[s.goBackBtn, { borderColor: accent }]}>
-          <Text style={[s.goBackBtnText, { color: accent }]}>Go Back</Text>
-        </TouchableOpacity>
+      <View style={[styles.root, styles.center, { padding: 24 }]}>
+        <Pressable onPress={goBack} style={[styles.back, { top: 12 }]} accessibilityLabel="Back"><ArrowLeft size={19} color="#fff" /></Pressable>
+        <Text style={styles.error}>{error || 'Song not found'}</Text>
       </View>
     );
   }
 
+  const isOwner = !!userId && song.artistId === userId;
+  const liveLyrics = !!song.lyrics && timedLyrics.length > 0 && isThisSongLoaded;
+  const lyricsLong = !!song.lyrics && (song.lyrics.split('\n').length > 7 || song.lyrics.length > 360);
+  const hasAbout = !!song.description && song.description !== 'No description available';
+  const deep = palette.ready ? palette.deep : '#0b0e16';
+  const mid = palette.ready ? palette.rest1 : '#161c2b';
+  const accent = mix(t.primary, '#ffffff', 0.45);
+  const barLine = standing ? `${song.artist} · #${standing.rank} in ${song.jurisdiction} ${standing.when}` : `${song.artist} · ${song.jurisdiction}`;
+  const languageName = song.language ? (taxonomy?.languages?.find((l: any) => l.code === song.language)?.name || song.language) : null;
+  const artH = width;
+
   return (
-    <View style={s.container}>
-      <ImageBackground source={artSrc(song.artwork)} style={StyleSheet.absoluteFillObject} blurRadius={30}>
-        <LinearGradient colors={['rgba(13,15,20,0.7)', C.bgPrimary]} style={StyleSheet.absoluteFillObject} />
-      </ImageBackground>
-
-      <ScrollView style={s.scroll} contentContainerStyle={s.scrollContent} showsVerticalScrollIndicator={false}>
-        <Animated.View style={{ opacity: fadeAnim, width: '100%' }}>
-
-          {/* ═══ HERO ═══ */}
-          <View style={s.hero}>
-            <Image source={artSrc(song.artwork)} style={s.albumArt} />
-            <View style={s.heroInfo}>
-              <TouchableOpacity
-                onPress={handleJurisdictionClick}
-                accessibilityRole="button"
-                accessibilityLabel={`View the ${song.jurisdiction} jurisdiction`}
-              >
-                <Text style={[s.jurisdiction, { color: accent }]}>{song.jurisdiction}</Text>
-              </TouchableOpacity>
-              <Text style={s.title}>
-                {song.title}
-                {song.explicit && <Text style={s.explicit}>  Explicit</Text>}
-              </Text>
-              <TouchableOpacity
-                style={s.artistRow}
-                onPress={handleArtistClick}
-                accessibilityRole="button"
-                accessibilityLabel={`View ${song.artist}'s artist page`}
-              >
-                <View style={[s.artistAvatar, !song.artistPhoto && { backgroundColor: accentDim, justifyContent: 'center', alignItems: 'center' }]}>
-                  {song.artistPhoto
-                    ? <Image source={{ uri: song.artistPhoto }} style={s.artistAvatarImg} />
-                    : <Text style={[s.artistInitial, { color: accent }]}>{song.artist?.charAt(0).toUpperCase()}</Text>}
-                </View>
-                <Text style={s.artistName}>{song.artist}</Text>
-              </TouchableOpacity>
-              <View style={s.meta}>
-                <Text style={s.metaText}>{formatDuration(song.duration)}</Text>
-                <View style={s.dot} />
-                <Text style={s.metaText}>{formatNumber(song.playCount)} plays</Text>
-                <View style={s.dot} />
-                <Text style={s.metaText}>{formatDate(song.createdAt)}</Text>
-                <View style={s.genrePill}><Text style={s.genreText}>{song.genre}</Text></View>
-              </View>
-              {(song.subgenres.length > 0 || song.moods.length > 0) && (
-                <View style={s.tags} accessibilityLabel="Subgenres and moods">
-                  {song.subgenres.map((sg) => (
-                    <TouchableOpacity
-                      key={sg.subgenreId}
-                      style={[s.tag, { backgroundColor: accentDim, borderColor: hexToRgba(accent, 0.35) }]}
-                      onPress={() => navigation.navigate('BrowseTag', { kind: 'subgenre', slug: sg.slug })}
-                      accessibilityLabel={`More ${sg.name} songs`}
-                    >
-                      <Text style={s.tagText}>{sg.name}</Text>
-                    </TouchableOpacity>
-                  ))}
-                  {song.moods.map((m) => (
-                    <TouchableOpacity
-                      key={m.moodId}
-                      style={[s.tag, s.tagMood]}
-                      onPress={() => navigation.navigate('BrowseTag', { kind: 'mood', slug: m.slug })}
-                      accessibilityLabel={`More ${m.name} songs`}
-                    >
-                      <Text style={s.tagText}>{m.name}</Text>
-                    </TouchableOpacity>
-                  ))}
-                </View>
-              )}
+    <View style={[styles.root, { backgroundColor: deep }]}>
+      <FollowBar bar={bar} backdrop={song.artwork}>
+        <Pressable onPress={bar.scrollToTop} style={styles.fbWho} accessibilityLabel={`Back to the top of ${song.title}`}>
+          {song.artwork && <Image source={{ uri: song.artwork }} style={styles.fbArt} />}
+          <View style={{ flex: 1, minWidth: 0 }}>
+            <Text style={styles.fbTitle} numberOfLines={1}>{song.title}</Text>
+            <View style={styles.fbLine}>
+              {isThisSongPlaying && <Eq on />}
+              <Text style={styles.fbSub} numberOfLines={1}>{isThisSongPlaying ? `Playing · ${song.artist}` : barLine}</Text>
             </View>
           </View>
+        </Pressable>
+        <Pressable onPress={handleLike} hitSlop={8} accessibilityLabel={isLiked ? `Unlike ${song.title}` : `Like ${song.title}`}>
+          <Heart size={18} color={isLiked ? accent : '#fff'} fill={isLiked ? accent : 'none'} />
+        </Pressable>
+        <Pressable onPress={handleVote} style={styles.fbPill}><Text style={styles.fbPillText}>Vote</Text></Pressable>
+        {bar.docked && (
+          <Pressable onPress={handleHeroPlay} style={[styles.fbDock, { backgroundColor: t.primary }]} accessibilityLabel={isThisSongPlaying ? `Pause ${song.title}` : `Play ${song.title}`}>
+            {isThisSongPlaying ? <PauseG size={16} /> : <PlayG size={17} />}
+          </Pressable>
+        )}
+      </FollowBar>
 
-          {/* ═══ PRIMARY ACTIONS ═══ */}
-          <View style={s.primaryActions}>
-            <TouchableOpacity
-              style={[s.btnPlay, { backgroundColor: accent }]}
-              onPress={handleHeroPlayClick}
-              accessibilityRole="button"
-              accessibilityLabel={isThisSongPlaying ? 'Pause' : 'Play'}
-            >
-              {isThisSongPlaying ? <PauseGlyph /> : <PlayGlyph />}
-              <Text style={s.btnPlayText}>{isThisSongPlaying ? 'Pause' : 'Play'}</Text>
-            </TouchableOpacity>
-            <TouchableOpacity style={[s.btnVote, { borderColor: accent }]} onPress={handleVote} accessibilityRole="button">
-              <Text style={s.btnVoteText}>Vote</Text>
-            </TouchableOpacity>
-            <TouchableOpacity
-              style={[s.btnLike, { borderColor: accent }, isLiked && { backgroundColor: accent }]}
-              onPress={handleLike}
-              accessibilityRole="button"
-              accessibilityState={{ selected: isLiked }}
-            >
-              <Heart size={16} color={isLiked ? '#fff' : C.textSecondary} fill={isLiked ? '#fff' : 'none'} />
-              <Text style={[s.btnLikeText, isLiked && s.btnLikeTextActive]}>{isLiked ? 'Liked' : 'Like'}</Text>
-            </TouchableOpacity>
+      <Animated.ScrollView ref={bar.scrollRef} onScroll={bar.onScroll} scrollEventThrottle={16} contentContainerStyle={{ paddingBottom: lift + 120 }}>
+        {/* ── POSTER FRONT ── */}
+        <View onLayout={bar.titleLayout}>
+          <View style={{ width, height: artH }}>
+            <Image source={song.artwork ? { uri: song.artwork } : undefined} style={[StyleSheet.absoluteFill, motionShown && { opacity: 0 }]} accessibilityLabel={`${song.title} artwork`} />
+            {isThisSongLoaded && motionCover.allowed && (
+              <MotionCover songId={song.id} active={isThisSongPlaying && !isExpanded} onShow={setMotionShown} />
+            )}
+            {isThisSongPlaying && (
+              <Animated.View pointerEvents="none" style={[StyleSheet.absoluteFill, { backgroundColor: palette.glow, opacity: pulseValue.interpolate({ inputRange: [0, 1], outputRange: [0, 0.18] }) }]} />
+            )}
+            <LinearGradient colors={['rgba(7,9,15,0.35)', 'transparent', 'transparent', deep]} locations={[0, 0.2, 0.5, 1]} style={StyleSheet.absoluteFill} pointerEvents="none" />
+            {motionCover.allowed && !isThisSongPlaying && (
+              <View style={styles.motionHint}><Text style={styles.motionHintText}>Motion cover · moves when this song plays</Text></View>
+            )}
           </View>
+          <Pressable onPress={goBack} style={styles.back} accessibilityLabel="Back"><ArrowLeft size={19} color="#fff" /></Pressable>
 
-          {/* ═══ STATS ═══ */}
-          {song.playsToday > 100 && (
-            <Text style={s.hotStat}>{formatNumber(song.playsToday)} plays today</Text>
-          )}
-
-          {/* ═══ SECONDARY ACTIONS — Don't Play · Report · Copy Link (matches web) ═══ */}
-          <View style={s.secondaryActions}>
-            <TouchableOpacity
-              style={[s.actionBtn, isBlocked && { backgroundColor: accentDim, borderColor: hexToRgba(accent, 0.3) }]}
-              onPress={handleDontPlay}
-              accessibilityRole="button"
-              accessibilityState={{ selected: isBlocked }}
-              accessibilityLabel={isBlocked ? `Allow ${song.title} to play again` : `Never play ${song.title}`}
-            >
-              <Text style={[s.actionBtnText, isBlocked && { color: accent }]}>{isBlocked ? "Won't Play ✓" : "Don't Play"}</Text>
-            </TouchableOpacity>
-            <TouchableOpacity style={s.actionBtn} onPress={handleReport} accessibilityRole="button">
-              <Text style={s.actionBtnText}>Report</Text>
-            </TouchableOpacity>
-            <TouchableOpacity style={s.actionBtn} onPress={handleCopyLink} accessibilityRole="button">
-              <Text style={s.actionBtnText} accessibilityLiveRegion="polite">{copySuccess ? 'Copied!' : 'Copy Link'}</Text>
-            </TouchableOpacity>
-          </View>
-
-          {/* ═══ LYRICS ═══ */}
-          {(song.lyrics || isOwner) && (
-            <View style={s.section}>
-              <View style={s.lyricsHeader}>
-                <Text style={s.sectionLabel}>Lyrics</Text>
-                {isOwner && (
-                  <TouchableOpacity
-                    style={[s.editBtn, { backgroundColor: accentDim }]}
-                    onPress={() => setShowLyricsWizard(true)}
-                    accessibilityRole="button"
-                  >
-                    <FileText size={13} color={accent} />
-                    <Text style={[s.editBtnText, { color: accent }]}>{song.lyrics ? 'Edit' : 'Add Lyrics'}</Text>
-                  </TouchableOpacity>
-                )}
-              </View>
-              {song.lyrics ? <Text style={s.lyricsBody}>{song.lyrics}</Text> : null}
+          <View style={styles.posterText}>
+            <Text style={styles.kicker}>
+              {standing && <Text>#{standing.rank} in </Text>}
+              <Text style={styles.kickerPlace} onPress={() => openScreen('Jurisdiction', { jurisdictionName: song.jurisdiction, jurisdictionId: song.jurisdictionId })}>{song.jurisdiction}</Text>
+              {standing && <Text> {standing.when}</Text>}
+            </Text>
+            <Text style={[styles.title, song.title.length > 24 && { fontSize: 30, lineHeight: 34 }]}>
+              {song.title}{song.explicit ? <Text style={styles.explicit}>  E</Text> : null}
+            </Text>
+            <Pressable onPress={openArtist} style={styles.artistRow} accessibilityLabel={`View ${song.artist}'s artist page`}>
+              {song.artistPhoto
+                ? <Image source={{ uri: song.artistPhoto }} style={styles.avatar} />
+                : <View style={[styles.avatar, styles.center, { backgroundColor: t.soft }]}><Text style={{ color: '#fff', fontWeight: '800' }}>{song.artist?.charAt(0).toUpperCase() || '?'}</Text></View>}
+              <Text style={styles.artistName}>{song.artist}</Text>
+            </Pressable>
+            <View style={styles.meta}>
+              <Text style={styles.metaText}>{formatDuration(song.duration)}  ·  {formatNumber(song.playCount)} plays  ·  {formatDate(song.createdAt)}</Text>
+              <View style={styles.genrePill}><Text style={styles.genreText}>{song.genre}</Text></View>
             </View>
-          )}
-
-          {/* ═══ RECOMMENDED ═══ */}
-          <View style={{ marginHorizontal: -16 }}>
-            <RecommendedSongs songId={song.id} />
-          </View>
-
-          {/* ═══ AD SPACE (none for Unis Plus) ═══ */}
-          <View style={{ marginTop: 20 }}>
-            <AdSlot placement="song" />
-          </View>
-
-          {/* ═══ COMMENTS ═══ */}
-          <View style={s.section}>
-            <CommentSection songId={song.id} userId={userId} songArtistId={song.artistId} />
-          </View>
-
-          {/* ═══ SIDEBAR (stacked on mobile) ═══ */}
-          <View style={s.sidebar}>
-            <View style={s.sidebarSection}>
-              <Text style={s.sidebarTitle}>Song Details</Text>
-              <View style={s.detailsGrid}>
-                <View style={s.detailCard}><Text style={s.detailLabel}>Duration</Text><Text style={s.detailValue}>{formatDuration(song.duration)}</Text></View>
-                <View style={s.detailCard}><Text style={s.detailLabel}>Uploaded</Text><Text style={s.detailValue}>{formatDate(song.createdAt)}</Text></View>
-                <View style={s.detailCard}><Text style={s.detailLabel}>Plays</Text><Text style={s.detailValue}>{formatNumber(song.playCount)}</Text></View>
-                <View style={s.detailCard}><Text style={s.detailLabel}>Likes</Text><Text style={s.detailValue}>{formatNumber(likeCount)}</Text></View>
-                {!!song.language && (
-                  <View style={s.detailCard}>
-                    <Text style={s.detailLabel}>Language</Text>
-                    <Text style={s.detailValue}>{taxonomy?.languages.find((l) => l.code === song.language)?.name || song.language}</Text>
-                  </View>
-                )}
-              </View>
-            </View>
-
-            <View style={s.sidebarSection}>
-              <Text style={s.sidebarTitle}>Artist</Text>
-              <TouchableOpacity
-                style={s.artistCard}
-                onPress={handleArtistClick}
-                accessibilityRole="button"
-                accessibilityLabel={`View ${song.artist}'s artist page`}
-              >
-                <View style={[s.artistCardAvatar, !song.artistPhoto && { backgroundColor: accentDim, justifyContent: 'center', alignItems: 'center' }]}>
-                  {song.artistPhoto
-                    ? <Image source={{ uri: song.artistPhoto }} style={s.artistCardAvatarImg} />
-                    : <Text style={[s.artistCardInitial, { color: accent }]}>{song.artist?.charAt(0).toUpperCase()}</Text>}
-                </View>
-                <View style={{ flex: 1 }}>
-                  <Text style={s.artistCardName}>{song.artist}</Text>
-                  <Text style={s.artistCardJur}>{song.jurisdiction}</Text>
-                </View>
-                <TouchableOpacity
-                  style={[s.followBtn, { backgroundColor: accentDim }, isFollowing && { backgroundColor: accent }]}
-                  onPress={handleFollow}
-                  accessibilityRole="button"
-                >
-                  <Text style={[s.followBtnText, { color: accent }, isFollowing && s.followBtnTextActive]}>{isFollowing ? 'Following' : 'Follow'}</Text>
-                </TouchableOpacity>
-              </TouchableOpacity>
-            </View>
-
-            {song.description && song.description !== 'No description available' && (
-              <View style={s.sidebarSection}>
-                <Text style={s.sidebarTitle}>About</Text>
-                <Text style={s.aboutText}>{song.description}</Text>
+            {(song.subgenres.length > 0 || song.moods.length > 0) && (
+              <View style={styles.tags}>
+                {song.subgenres.map((sg: any) => (
+                  <Pressable key={sg.subgenreId} onPress={() => openScreen('BrowseTag', { kind: 'subgenre', slug: sg.slug })} style={styles.tag} accessibilityLabel={`More ${sg.name} songs`}>
+                    <Text style={styles.tagText}>{sg.name}</Text>
+                  </Pressable>
+                ))}
+                {song.moods.map((m: any) => (
+                  <Pressable key={m.moodId} onPress={() => openScreen('BrowseTag', { kind: 'mood', slug: m.slug })} style={[styles.tag, styles.tagMood]} accessibilityLabel={`More ${m.name} songs`}>
+                    <Text style={styles.tagText}>{m.name}</Text>
+                  </Pressable>
+                ))}
               </View>
             )}
+          </View>
+        </View>
 
-            <View style={s.sidebarSection}>
-              <Text style={s.sidebarTitle}>Credits</Text>
-              {[{ role: 'Producer', name: song.credits.producer }, { role: 'Writer', name: song.credits.writer }, { role: 'Mix', name: song.credits.mix }].map((c, i) => (
-                <View key={i} style={s.creditRow}>
-                  <Text style={s.creditRole}>{c.role}</Text>
-                  <Text style={s.creditName}>{c.name}</Text>
+        <View style={styles.body}>
+          {/* ── ACTIONS ── */}
+          <View style={styles.actions} onLayout={bar.playLayout}>
+            <Pressable onPress={handleLike} style={styles.iconBtn} accessibilityLabel={isLiked ? `Unlike ${song.title}` : `Like ${song.title}`} accessibilityState={{ selected: isLiked }}>
+              <Heart size={24} color={isLiked ? accent : '#fff'} fill={isLiked ? accent : 'none'} />
+            </Pressable>
+            <Pressable onPress={handleShare} style={styles.iconBtn} accessibilityLabel={`Share ${song.title}`}><Share2 size={22} color="#fff" /></Pressable>
+            <Pressable onPress={() => setMoreOpen(true)} style={styles.iconBtn} accessibilityLabel="More options"><Ellipsis size={22} color="#fff" /></Pressable>
+            <View style={{ flex: 1 }} />
+            <Pressable onPress={handleHeroPlay} style={({ pressed }) => [styles.play, { backgroundColor: t.primary, shadowColor: t.primary }, pressed && { transform: [{ scale: 0.96 }] }]} accessibilityLabel={isThisSongPlaying ? `Pause ${song.title}` : `Play ${song.title}`}>
+              {isThisSongPlaying ? <PauseG /> : <PlayG />}
+            </Pressable>
+          </View>
+
+          <Pressable onPress={handleVote} style={({ pressed }) => [styles.voteCard, { backgroundColor: t.primary }, pressed && { opacity: 0.9 }]} accessibilityRole="button">
+            <VoteIcon size={22} color="#fff" />
+            <View style={{ flex: 1 }}>
+              <Text style={styles.voteTitle} numberOfLines={1}>Vote for {song.title}</Text>
+              <Text style={styles.voteSub}>Moves it up the {song.jurisdiction} rankings</Text>
+            </View>
+            <ChevronRight size={18} color="#fff" />
+          </Pressable>
+
+          {song.playsToday > 100 && (
+            <View style={styles.hot}><TrendingUp size={15} color="#ffb36b" /><Text style={styles.hotText}>{formatNumber(song.playsToday)} plays today</Text></View>
+          )}
+
+          {song.releaseId && <SongReleaseLink releaseId={song.releaseId} trackNumber={song.trackNumber} />}
+
+          {/* ── LYRICS ── */}
+          {song.lyrics ? (
+            <View style={[styles.lyrics, { backgroundColor: mid }]}>
+              <View style={styles.lyricsHead}>
+                <Text style={styles.lyricsLabel}>Lyrics</Text>
+                {isOwner && (
+                  <Pressable onPress={() => setShowLyricsWizard(true)} style={styles.chipBtn}><FileText size={14} color="#fff" /><Text style={styles.chipBtnText}>Edit</Text></Pressable>
+                )}
+                {!liveLyrics && lyricsLong && (
+                  <Pressable onPress={() => setLyricsOpen((o) => !o)} style={styles.chipBtn}><Text style={styles.chipBtnText}>{lyricsOpen ? 'Show less' : 'Show all'}</Text></Pressable>
+                )}
+              </View>
+              {liveLyrics ? (
+                <View style={{ height: 320 }}>
+                  <LyricsLines
+                    lines={timedLyrics}
+                    clock={clock}
+                    size="md"
+                    playing={isPlaying}
+                    onSeek={(sec) => { seekTo(sec * 1000); if (!isPlaying) togglePlayPause(); }}
+                    label={`Lyrics for ${song.title}`}
+                  />
+                </View>
+              ) : (
+                <Text style={styles.lyricsBody} numberOfLines={lyricsLong && !lyricsOpen ? 8 : undefined}>{song.lyrics}</Text>
+              )}
+              {timedLyrics.length > 0 && !isThisSongLoaded && <Text style={styles.lyricsHint}>Press play and these lyrics move with the song.</Text>}
+            </View>
+          ) : isOwner && (
+            <View style={styles.lyricsEmpty}>
+              <View style={styles.lyricsEmptyIcon}><Mic size={19} color="#fff" /></View>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.lyricsEmptyTitle}>Lyrics</Text>
+                <Text style={styles.lyricsEmptyText}>Only you see this until you add them.</Text>
+              </View>
+              <Pressable onPress={() => setShowLyricsWizard(true)} style={[styles.chipBtn, { backgroundColor: t.primary }]}><Text style={styles.chipBtnText}>Add lyrics</Text></Pressable>
+            </View>
+          )}
+
+          {hasAbout && (
+            <View style={styles.card}>
+              <Text style={styles.cardTitle}>About the song</Text>
+              <Text style={styles.aboutText}>{song.description}</Text>
+            </View>
+          )}
+
+          <DayOnes songId={song.id} songTitle={song.title} artistName={song.artist} userId={userId} onPlay={handlePlay} />
+
+          <View style={styles.card}>
+            <Text style={styles.cardTitle}>Song details</Text>
+            <View style={styles.details}>
+              {[
+                ['Duration', formatDuration(song.duration)],
+                ['Uploaded', formatDate(song.createdAt)],
+                ['Plays', formatNumber(song.playCount)],
+                ['Likes', formatNumber(likeCount)],
+                ...(languageName ? [['Language', languageName]] : []),
+              ].map(([label, value]) => (
+                <View key={label} style={styles.detail}>
+                  <Text style={styles.detailLabel}>{label}</Text>
+                  <Text style={styles.detailValue}>{value}</Text>
                 </View>
               ))}
             </View>
           </View>
 
-        </Animated.View>
-        {/* Keep content clear of the fixed mini-player tray when a track is loaded. */}
-        <View style={{ height: currentMedia ? 120 : 40 }} />
-      </ScrollView>
+          {/* ── ARTIST: a photo card with Follow ── */}
+          <Pressable onPress={openArtist} style={styles.artistCard} accessibilityLabel={`View ${song.artist}'s artist page`}>
+            {song.artistPhoto
+              ? <Image source={{ uri: song.artistPhoto }} style={StyleSheet.absoluteFill} />
+              : <View style={[StyleSheet.absoluteFill, styles.center, { backgroundColor: mix(t.primary, '#07090f', 0.5) }]}><Text style={styles.artistInitial}>{song.artist?.charAt(0).toUpperCase() || '?'}</Text></View>}
+            <LinearGradient colors={['transparent', 'rgba(7,9,15,0.9)']} locations={[0.4, 1]} style={StyleSheet.absoluteFill} />
+            <View style={styles.artistKicker}><Text style={styles.artistKickerText}>Artist</Text></View>
+            <View style={styles.artistFoot}>
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <Text style={styles.artistCardName} numberOfLines={1}>{song.artist}</Text>
+                <Text style={styles.artistCardJur}>{song.jurisdiction}</Text>
+              </View>
+              {!isOwner && (
+                <Pressable onPress={handleFollow} style={[styles.follow, isFollowing && styles.following]}>
+                  {isFollowing && <Check size={14} color="#fff" />}
+                  <Text style={[styles.followText, !isFollowing && { color: '#07090f' }]}>{isFollowing ? 'Following' : 'Follow'}</Text>
+                </Pressable>
+              )}
+            </View>
+          </Pressable>
+
+          {artistPhotos.length > 0 && (
+            <View style={styles.card}>
+              <View style={styles.cardHead}>
+                <Text style={styles.cardTitle}>Photos</Text>
+                {artistPhotos.length > 6 && <Pressable onPress={openArtist}><Text style={styles.cardLink}>See all {artistPhotos.length}</Text></Pressable>}
+              </View>
+              <View style={styles.grid}>
+                {artistPhotos.slice(0, 6).map((p, idx) => (
+                  <Pressable key={p.photoId || idx} onPress={() => setPhotoIndex(idx)} style={styles.gridCell} accessibilityLabel={`Open photo ${idx + 1} of ${artistPhotos.length}`}>
+                    <Image source={{ uri: buildUrl(p.photoUrl) || undefined }} style={StyleSheet.absoluteFill} />
+                  </Pressable>
+                ))}
+              </View>
+            </View>
+          )}
+
+          <RecommendedSongs songId={song.id} />
+          <View style={{ marginVertical: 16 }}><AdSlot placement="song" /></View>
+          <CommentSection songId={song.id} userId={userId} songArtistId={song.artistId} />
+        </View>
+      </Animated.ScrollView>
+
+      <Sheet visible={moreOpen} onClose={() => setMoreOpen(false)} title={song.title}>
+        <Pressable onPress={handleDontPlay} style={styles.menuRow} accessibilityRole="switch" accessibilityState={{ checked: isBlocked }}>
+          <Ban size={19} color="#fff" />
+          <View style={{ flex: 1 }}>
+            <Text style={styles.menuText}>{isBlocked ? 'Won’t play' : 'Don’t play'}</Text>
+            <Text style={styles.menuSub}>Your queue skips it</Text>
+          </View>
+          <View style={[styles.switch, isBlocked && { backgroundColor: t.primary }]}><View style={[styles.knob, isBlocked && { transform: [{ translateX: 18 }] }]} /></View>
+        </Pressable>
+        <Pressable onPress={handleReport} style={styles.menuRow}>
+          <Flag size={19} color="#fff" />
+          <Text style={styles.menuText}>Report</Text>
+        </Pressable>
+      </Sheet>
+
+      <PhotoLightbox photos={artistPhotos} index={photoIndex} artistName={song.artist} onClose={() => setPhotoIndex(null)} />
 
       {showLyricsWizard && (
-        <LyricsWizard
-          visible={showLyricsWizard}
-          onClose={() => setShowLyricsWizard(false)}
-          onSuccess={refreshSong}
-          song={{ id: song.id, songId: song.id, lyrics: song.lyrics } as any}
-        />
+        <LyricsWizard visible={showLyricsWizard} onClose={() => setShowLyricsWizard(false)} onSuccess={refreshLyrics}
+          song={{ id: song.id, songId: song.id, title: song.title, lyrics: song.lyrics, syncedLyrics: song.syncedLyrics, url: song.url } as any} />
       )}
 
       <VotingWizard
         visible={showVotingWizard}
         onClose={() => { setShowVotingWizard(false); setSelectedNominee(null); }}
-        onVoteSuccess={() => { setShowVotingWizard(false); refreshSong(); }}
+        onVoteSuccess={() => setShowVotingWizard(false)}
         nominee={selectedNominee}
         userId={userId || ''}
-        filters={{ selectedGenre: song.genre.toLowerCase().replace('/', '-'), selectedType: 'song', selectedInterval: 'daily', selectedJurisdiction: song.jurisdiction.toLowerCase().replace(' ', '-') }}
+        filters={{ selectedGenre: song.genre.toLowerCase().replace('/', '-'), selectedType: 'song', selectedInterval: 'daily', selectedJurisdiction: song.jurisdiction.toLowerCase().replace(' ', '-') } as any}
       />
     </View>
   );
-};
+}
 
-// Hero play/pause glyphs — drawn with Views so no extra icon import is needed.
-const PlayGlyph = () => (
-  <View style={{ width: 0, height: 0, borderTopWidth: 6, borderBottomWidth: 6, borderLeftWidth: 10, borderTopColor: 'transparent', borderBottomColor: 'transparent', borderLeftColor: '#fff', marginRight: 2 }} />
-);
-const PauseGlyph = () => (
-  <View style={{ flexDirection: 'row', gap: 3 }}>
-    <View style={{ width: 3, height: 12, backgroundColor: '#fff', borderRadius: 1 }} />
-    <View style={{ width: 3, height: 12, backgroundColor: '#fff', borderRadius: 1 }} />
-  </View>
-);
-
-const s = StyleSheet.create({
-  container: { flex: 1, backgroundColor: C.bgPrimary },
-  scroll: { flex: 1 },
-  scrollContent: { padding: 16, paddingTop: 8 },
-  loadingWrap: { flex: 1, backgroundColor: C.bgPrimary, justifyContent: 'center', alignItems: 'center' },
-  loadingText: { color: C.textSecondary, marginTop: 12 },
-  errorText: { color: C.accentRed, fontSize: 15, marginBottom: 16 },
-  goBackBtn: { borderWidth: 1, borderRadius: 8, paddingVertical: 10, paddingHorizontal: 24 },
-  goBackBtnText: { fontSize: 14 },
-
-  // Hero
-  hero: { flexDirection: IS_MOBILE ? 'column' : 'row', alignItems: IS_MOBILE ? 'center' : 'flex-end', gap: IS_MOBILE ? 20 : 28, marginBottom: 20 },
-  albumArt: { width: ARTWORK_SIZE, height: ARTWORK_SIZE, borderRadius: 8, shadowColor: '#000', shadowOffset: { width: 0, height: 12 }, shadowOpacity: 0.5, shadowRadius: 24, elevation: 8 },
-  heroInfo: { flex: 1, alignItems: IS_MOBILE ? 'center' : 'flex-start', minWidth: 0 },
-  jurisdiction: { fontSize: 10, letterSpacing: 1.5, textTransform: 'uppercase', marginBottom: 6 },
-  title: { fontSize: IS_MOBILE ? 28 : 36, fontWeight: '700', color: C.textPrimary, letterSpacing: -0.5, textAlign: IS_MOBILE ? 'center' : 'left', marginBottom: 10 },
-  explicit: { color: C.accentRed, fontSize: 12, fontWeight: '700' },
-  artistRow: { flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 8 },
-  artistAvatar: { width: 28, height: 28, borderRadius: 14, overflow: 'hidden' },
-  artistAvatarImg: { width: '100%', height: '100%' },
-  artistInitial: { fontSize: 12, fontWeight: '600' },
-  artistName: { fontSize: 15, fontWeight: '500', color: C.textPrimary },
-  meta: { flexDirection: 'row', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginBottom: 6, justifyContent: IS_MOBILE ? 'center' : 'flex-start' },
-  metaText: { fontSize: 13, color: C.textSecondary },
-  dot: { width: 3, height: 3, borderRadius: 1.5, backgroundColor: C.textTertiary },
-  tags: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 8, justifyContent: IS_MOBILE ? 'center' : 'flex-start' },
-  tag: { paddingHorizontal: 10, paddingVertical: 4, borderRadius: 999, borderWidth: 1 },
-  tagMood: { backgroundColor: 'rgba(255,255,255,0.06)', borderColor: 'rgba(255,255,255,0.14)' },
-  tagText: { color: C.textPrimary, fontSize: 12, fontWeight: '600' },
-  genrePill: { backgroundColor: C.bgSurface, borderWidth: 1, borderColor: C.borderDefault, borderRadius: 6, paddingHorizontal: 8, paddingVertical: 2 },
-  genreText: { fontSize: 11, color: C.textTertiary },
-
-  // Primary actions
-  primaryActions: { flexDirection: 'row', gap: 10, marginBottom: 16, flexWrap: 'wrap', justifyContent: IS_MOBILE ? 'center' : 'flex-start' },
-  btnPlay: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 10, paddingHorizontal: 24, borderRadius: 6 },
-  btnPlayText: { color: '#fff', fontSize: 14, fontWeight: '600' },
-  btnVote: { paddingVertical: 10, paddingHorizontal: 28, borderWidth: 2, borderRadius: 6 },
-  btnVoteText: { color: C.textPrimary, fontSize: 14, fontWeight: '600' },
-  btnLike: { flexDirection: 'row', alignItems: 'center', gap: 6, paddingVertical: 10, paddingHorizontal: 18, borderWidth: 2, borderRadius: 6 },
-  btnLikeText: { color: C.textSecondary, fontSize: 14, fontWeight: '600' },
-  btnLikeTextActive: { color: '#fff' },
-
-  hotStat: { color: C.accentGreen, fontWeight: '600', fontSize: 13, marginBottom: 12, textAlign: IS_MOBILE ? 'center' : 'left' },
-
-  // Secondary actions
-  secondaryActions: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 24, paddingBottom: 20, borderBottomWidth: 1, borderBottomColor: C.borderDefault, justifyContent: IS_MOBILE ? 'center' : 'flex-start' },
-  actionBtn: { paddingVertical: 8, paddingHorizontal: 14, borderWidth: 1, borderColor: C.borderHover, borderRadius: 6 },
-  actionBtnText: { color: C.textSecondary, fontSize: 13, fontWeight: '500' },
-
-  // Sections
-  section: { marginBottom: 24 },
-  lyricsHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 },
-  sectionLabel: { fontSize: 10, letterSpacing: 1.5, textTransform: 'uppercase', color: C.textTertiary },
-  lyricsBody: { fontSize: 15, lineHeight: 30, color: C.textSecondary },
-  editBtn: { flexDirection: 'row', alignItems: 'center', gap: 4, paddingVertical: 6, paddingHorizontal: 12, borderRadius: 6 },
-  editBtnText: { fontSize: 12, fontWeight: '500' },
-
-  // Sidebar (stacked below on mobile)
-  sidebar: { backgroundColor: C.bgSecondary, borderRadius: 12, padding: 20, marginTop: 8 },
-  sidebarSection: { marginBottom: 24 },
-  sidebarTitle: { fontSize: 11, fontWeight: '600', letterSpacing: 1.8, textTransform: 'uppercase', color: C.textTertiary, marginBottom: 12 },
-  detailsGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 10 },
-  detailCard: { backgroundColor: C.bgTertiary, borderRadius: 8, padding: 12, minWidth: '45%', flex: 1 },
-  detailLabel: { fontSize: 10, color: C.textTertiary, textTransform: 'uppercase', letterSpacing: 0.8, marginBottom: 4 },
-  detailValue: { fontSize: 14, fontWeight: '500', color: C.textPrimary },
-
-  artistCard: { flexDirection: 'row', alignItems: 'center', gap: 12, backgroundColor: C.bgTertiary, borderRadius: 12, padding: 12 },
-  artistCardAvatar: { width: 44, height: 44, borderRadius: 22, overflow: 'hidden' },
-  artistCardAvatarImg: { width: '100%', height: '100%' },
-  artistCardInitial: { fontSize: 16, fontWeight: '600' },
-  artistCardName: { fontSize: 14, fontWeight: '500', color: C.textPrimary, marginBottom: 2 },
-  artistCardJur: { fontSize: 11, color: C.textTertiary },
-  followBtn: { borderRadius: 6, paddingVertical: 6, paddingHorizontal: 14 },
-  followBtnText: { fontSize: 10, fontWeight: '600', textTransform: 'uppercase', letterSpacing: 0.8 },
-  followBtnTextActive: { color: '#fff' },
-
-  aboutText: { fontSize: 13, lineHeight: 20, color: C.textSecondary },
-  creditRow: { flexDirection: 'row', justifyContent: 'space-between', paddingVertical: 8, borderBottomWidth: 1, borderBottomColor: C.borderDefault },
-  creditRole: { fontSize: 11, color: C.textTertiary, textTransform: 'uppercase', letterSpacing: 0.5 },
-  creditName: { fontSize: 13, color: C.textSecondary },
+const styles = StyleSheet.create({
+  root: { flex: 1, backgroundColor: '#0b0e16' },
+  center: { alignItems: 'center', justifyContent: 'center' },
+  error: { color: '#fff', fontSize: 16, textAlign: 'center', lineHeight: 22 },
+  back: { position: 'absolute', top: 12, left: 12, width: 40, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(7,9,15,0.55)' },
+  motionHint: { position: 'absolute', left: 16, bottom: 140, paddingHorizontal: 10, paddingVertical: 5, borderRadius: 999, backgroundColor: 'rgba(7,9,15,0.6)' },
+  motionHintText: { color: '#fff', fontSize: 11.5, fontWeight: '700' },
+  posterText: { marginTop: -120, paddingHorizontal: 18 },
+  kicker: { color: 'rgba(255,255,255,0.85)', fontSize: 12, fontWeight: '800', letterSpacing: 1, textTransform: 'uppercase' },
+  kickerPlace: { textDecorationLine: 'underline' },
+  title: { color: '#fff', fontSize: 38, lineHeight: 42, fontWeight: '800', letterSpacing: -1, marginTop: 6 },
+  explicit: { fontSize: 14, fontWeight: '800', color: 'rgba(255,255,255,0.7)' },
+  artistRow: { flexDirection: 'row', alignItems: 'center', gap: 10, marginTop: 10, alignSelf: 'flex-start' },
+  avatar: { width: 30, height: 30, borderRadius: 15 },
+  artistName: { color: '#fff', fontSize: 16, fontWeight: '700' },
+  meta: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginTop: 10 },
+  metaText: { color: 'rgba(255,255,255,0.72)', fontSize: 13.5 },
+  genrePill: { paddingHorizontal: 9, paddingVertical: 3, borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.14)' },
+  genreText: { color: '#fff', fontSize: 12, fontWeight: '700' },
+  tags: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 12 },
+  tag: { paddingHorizontal: 11, paddingVertical: 6, borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.1)', borderWidth: 1, borderColor: 'rgba(255,255,255,0.14)' },
+  tagMood: { backgroundColor: 'rgba(255,255,255,0.05)' },
+  tagText: { color: '#fff', fontSize: 12.5, fontWeight: '700' },
+  body: { paddingHorizontal: 16, paddingTop: 16 },
+  actions: { flexDirection: 'row', alignItems: 'center', gap: 4, marginBottom: 14 },
+  iconBtn: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
+  play: { width: 58, height: 58, borderRadius: 29, alignItems: 'center', justifyContent: 'center', shadowOpacity: 0.5, shadowRadius: 14, shadowOffset: { width: 0, height: 8 }, elevation: 6 },
+  voteCard: { flexDirection: 'row', alignItems: 'center', gap: 12, padding: 14, borderRadius: 16, marginBottom: 14 },
+  voteTitle: { color: '#fff', fontSize: 15.5, fontWeight: '800' },
+  voteSub: { color: 'rgba(255,255,255,0.85)', fontSize: 12.5, marginTop: 2 },
+  hot: { flexDirection: 'row', alignItems: 'center', gap: 6, alignSelf: 'flex-start', paddingHorizontal: 10, paddingVertical: 5, borderRadius: 999, backgroundColor: 'rgba(255,140,60,0.14)', marginBottom: 14 },
+  hotText: { color: '#ffb36b', fontSize: 12.5, fontWeight: '700' },
+  lyrics: { borderRadius: 18, padding: 16, marginBottom: 16 },
+  lyricsHead: { flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 10 },
+  lyricsLabel: { flex: 1, color: '#fff', fontSize: 19, fontWeight: '800' },
+  chipBtn: { flexDirection: 'row', alignItems: 'center', gap: 5, height: 30, paddingHorizontal: 12, borderRadius: 15, backgroundColor: 'rgba(255,255,255,0.14)' },
+  chipBtnText: { color: '#fff', fontSize: 12.5, fontWeight: '700' },
+  lyricsBody: { color: '#fff', fontSize: 17, lineHeight: 26, fontWeight: '700' },
+  lyricsHint: { color: 'rgba(255,255,255,0.65)', fontSize: 12.5, marginTop: 10 },
+  lyricsEmpty: { flexDirection: 'row', alignItems: 'center', gap: 12, padding: 14, borderRadius: 16, borderWidth: 1, borderStyle: 'dashed', borderColor: 'rgba(255,255,255,0.2)', marginBottom: 16 },
+  lyricsEmptyIcon: { width: 38, height: 38, borderRadius: 19, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(255,255,255,0.1)' },
+  lyricsEmptyTitle: { color: '#fff', fontSize: 15, fontWeight: '800' },
+  lyricsEmptyText: { color: 'rgba(255,255,255,0.6)', fontSize: 12.5 },
+  card: { padding: 16, borderRadius: 18, backgroundColor: 'rgba(255,255,255,0.05)', borderWidth: 1, borderColor: 'rgba(255,255,255,0.07)', marginBottom: 16 },
+  cardHead: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  cardTitle: { color: '#fff', fontSize: 18, fontWeight: '800', marginBottom: 10 },
+  cardLink: { color: 'rgba(255,255,255,0.75)', fontSize: 13.5, fontWeight: '700', marginBottom: 10 },
+  aboutText: { color: 'rgba(255,255,255,0.82)', fontSize: 15, lineHeight: 22 },
+  details: { flexDirection: 'row', flexWrap: 'wrap', rowGap: 12 },
+  detail: { width: '50%' },
+  detailLabel: { color: 'rgba(255,255,255,0.55)', fontSize: 12, fontWeight: '700', textTransform: 'uppercase', letterSpacing: 0.6 },
+  detailValue: { color: '#fff', fontSize: 15.5, fontWeight: '700', marginTop: 2 },
+  artistCard: { height: 280, borderRadius: 18, overflow: 'hidden', marginBottom: 16, backgroundColor: '#141a28' },
+  artistInitial: { color: '#fff', fontSize: 90, fontWeight: '800' },
+  artistKicker: { position: 'absolute', top: 12, left: 12, paddingHorizontal: 9, paddingVertical: 4, borderRadius: 999, backgroundColor: 'rgba(7,9,15,0.6)' },
+  artistKickerText: { color: '#fff', fontSize: 11, fontWeight: '800', letterSpacing: 0.8, textTransform: 'uppercase' },
+  artistFoot: { position: 'absolute', left: 14, right: 14, bottom: 14, flexDirection: 'row', alignItems: 'center', gap: 10 },
+  artistCardName: { color: '#fff', fontSize: 22, fontWeight: '800' },
+  artistCardJur: { color: 'rgba(255,255,255,0.75)', fontSize: 13.5 },
+  follow: { flexDirection: 'row', alignItems: 'center', gap: 5, height: 36, paddingHorizontal: 16, borderRadius: 18, backgroundColor: '#fff' },
+  following: { backgroundColor: 'rgba(255,255,255,0.18)', borderWidth: 1, borderColor: 'rgba(255,255,255,0.35)' },
+  followText: { color: '#fff', fontSize: 14, fontWeight: '800' },
+  grid: { flexDirection: 'row', flexWrap: 'wrap', gap: 4 },
+  gridCell: { width: '32.6%', aspectRatio: 1, borderRadius: 8, overflow: 'hidden', backgroundColor: 'rgba(255,255,255,0.06)' },
+  fbWho: { flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 10 },
+  fbArt: { width: 36, height: 36, borderRadius: 6 },
+  fbTitle: { color: '#fff', fontSize: 14.5, fontWeight: '800' },
+  fbLine: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  fbSub: { flex: 1, color: 'rgba(255,255,255,0.75)', fontSize: 12 },
+  fbPill: { height: 32, paddingHorizontal: 14, borderRadius: 16, backgroundColor: 'rgba(255,255,255,0.16)', justifyContent: 'center' },
+  fbPillText: { color: '#fff', fontSize: 13, fontWeight: '800' },
+  fbDock: { width: 38, height: 38, borderRadius: 19, alignItems: 'center', justifyContent: 'center' },
+  menuRow: { flexDirection: 'row', alignItems: 'center', gap: 14, paddingVertical: 14 },
+  menuText: { color: '#fff', fontSize: 15.5, fontWeight: '600' },
+  menuSub: { color: 'rgba(255,255,255,0.6)', fontSize: 12.5, marginTop: 1 },
+  switch: { width: 44, height: 26, borderRadius: 13, padding: 2, backgroundColor: 'rgba(255,255,255,0.22)' },
+  knob: { width: 22, height: 22, borderRadius: 11, backgroundColor: '#fff' },
 });
-
-export default SongScreen;

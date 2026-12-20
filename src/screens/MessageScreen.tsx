@@ -1,18 +1,28 @@
 // src/screens/MessageScreen.tsx
 // ─────────────────────────────────────────────────────────────
-// Inbox — mobile port of web src/MessagePage.jsx (Oct 2026 premium pass on
-// the two-lane backend):
-//   • Chats | Requests tabs with a sliding highlight; Filtered requests folder
+// Inbox — mobile port of web src/MessagePage.jsx (★ Nov 2026 redesign):
+//   • header: title + "2 unread · 1 request", round Settings + New buttons
+//   • a real search bar at the top (the floating Search pill is gone)
+//   • team invites and New releases pinned on top (NewReleasesRow → the list)
+//   • requests are a card at the top, not a quiet tab — it opens the Requests
+//     view, where each request has Accept / Decline right on the row
+//   • filter chips: All · Unread · Artists · Supporters
+//   • each row shows the person's area (otherJurisdictionName)
+//   • pinned chats: up to 3, private to you; long-press a row → Pin / Unpin
+//   • first visit: "Say hi to the artists around you" — this week's top
+//     artists in the user's area, each with a Message button
+// Earlier passes (Oct 2026, still true):
 //   • Active now row (presence from the socket overrides the last fetch)
 //   • rows start loading their thread the moment a finger lands
 //     (utils/dmThreads.prefetchThread); "now · 2m · 5m" stay live
 //   • new messages update the row instantly, then the server confirms
-//   • New message (people picker), Message settings, Search
+//   • New message (people picker), Message settings
 //   • an open thread takes the whole screen (slides in over the inbox)
 // One socket connection lives here and feeds the open thread.
 //
 // Hand-off from a profile/dashboard "Message" button:
 //   navigation.navigate('Messages', { compose: { userId, username, photoUrl } })
+// { view: 'releases' } opens the New releases list.
 // ─────────────────────────────────────────────────────────────
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -35,7 +45,14 @@ import { useMessagingSocket } from '../hooks/useMessagingSocket';
 import { prefetchThread, previewFor } from '../utils/dmThreads';
 import { haptic } from '../utils/dmFeedback';
 import { emitAppEvent } from '../utils/appEvents';
-import { useUnisTheme } from '../theme/unisTheme';
+import { useUnisTheme, rgba } from '../theme/unisTheme';
+import { INTERVAL_IDS } from '../utils/IdMappings';
+import { setChromeImmersive, useBottomBarLift } from '../utils/bottomBar';
+import { openScreen } from '../navigation/navigationRef';
+import Svg, { Path } from 'react-native-svg';
+import Sheet from '../components/ui/Sheet';
+import TeamInviteCards from '../components/TeamInviteCards';
+import { NewReleasesRow, NewReleasesView } from '../components/NewReleases';
 import {
   ArrowBackIcon, SlidersIcon, ComposeIcon, SearchIcon, CloseIcon, FilterIcon,
   MessagesIcon, NoteIcon, SupportIcon, FindIcon,
@@ -52,6 +69,11 @@ const PREVIEW_SUPPORT = 'Sent support';
 const PREVIEW_TRACK = 'Shared a track';
 
 const pingUnread = () => emitAppEvent('messages-updated');
+const PIN_LIMIT = 3;
+const pinTime = (c: any) => { const ts = Date.parse(c.pinnedAt || ''); return Number.isFinite(ts) ? ts : 0; };
+const PinGlyph: React.FC<{ size?: number; color?: string }> = ({ size = 13, color = 'rgba(255,255,255,0.6)' }) => (
+  <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth={2} strokeLinecap="round" strokeLinejoin="round"><Path d="M9 4h6l-1 5 3 3H7l3-3z" /><Path d="M12 12v8" /></Svg>
+);
 
 function useNow(ms: number) {
   const [now, setNow] = useState(() => Date.now());
@@ -104,8 +126,14 @@ const MessageScreen: React.FC = () => {
   const [showFiltered, setShowFiltered] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [searchOpen, setSearchOpen] = useState(false);
   const [filter, setFilter] = useState('');
+  const [chip, setChip] = useState<'all' | 'unread' | 'artists' | 'supporters'>('all');
+  const [requestBusy, setRequestBusy] = useState<Record<string, string>>({});
+  const [suggestions, setSuggestions] = useState<{ status: string; items: any[]; live: boolean }>({ status: 'idle', items: [], live: true });
+  const [releasesOpen, setReleasesOpen] = useState(route.params?.view === 'releases');
+  const [pinMenu, setPinMenu] = useState<any>(null);
+  const pinBusy = useRef(new Set<string>());
+  const lift = useBottomBarLift();
 
   const [incoming, setIncoming] = useState<any>(null);
   const [liveReaction, setLiveReaction] = useState<any>(null);
@@ -113,9 +141,6 @@ const MessageScreen: React.FC = () => {
   const [typingMap, setTypingMap] = useState<Record<string, boolean>>({});
   const [presence, setPresence] = useState<Record<string, boolean>>({});
 
-  const tabLayouts = useRef<Record<string, { x: number; w: number }>>({});
-  const indX = useRef(new Animated.Value(0)).current;
-  const indW = useRef(new Animated.Value(0)).current;
   const typingTimers = useRef<Record<string, any>>({});
   const refreshTimer = useRef<any>(null);
   const conversationsRef = useRef(conversations);
@@ -266,38 +291,112 @@ const MessageScreen: React.FC = () => {
   const laneRows = tab === 'requests' ? (showFiltered ? filtered : requests) : chats;
   const visible = useMemo(() => {
     const q = filter.trim().toLowerCase();
-    if (!q) return laneRows;
-    return laneRows.filter((c) => (c.otherUsername || '').toLowerCase().includes(q) || (c.lastMessagePreview || '').toLowerCase().includes(q));
-  }, [laneRows, filter]);
+    const tests: Record<string, (c: any) => boolean> = {
+      all: () => true,
+      unread: (c) => c.unreadCount > 0,
+      artists: (c) => c.otherRole === 'artist',
+      supporters: (c) => !!c.otherSupportsMe,
+    };
+    const test = tab === 'chats' ? (tests[chip] || tests.all) : tests.all;
+    const rows = laneRows.filter((c) => test(c) && (!q
+      || (c.otherUsername || '').toLowerCase().includes(q)
+      || (c.lastMessagePreview || '').toLowerCase().includes(q)
+      || (c.otherJurisdictionName || '').toLowerCase().includes(q)));
+    if (tab !== 'chats') return rows;
+    // Pinned chats stay on top, in the order they were pinned.
+    const pinned = rows.filter((c) => c.pinnedAt).sort((a, b) => pinTime(a) - pinTime(b));
+    return pinned.length ? [...pinned, ...rows.filter((c) => !c.pinnedAt)] : rows;
+  }, [laneRows, filter, chip, tab]);
   const realSelected = useMemo(() => conversations.find((c) => c.id === selectedId) || null, [conversations, selectedId]);
   const selected = realSelected || draft;
 
-  // Sliding tab highlight.
-  const moveIndicator = useCallback((key: string, animated = true) => {
-    const l = tabLayouts.current[key];
-    if (!l) return;
-    if (animated) {
-      Animated.parallel([
-        Animated.spring(indX, { toValue: l.x, useNativeDriver: false, friction: 9 }),
-        Animated.spring(indW, { toValue: l.w, useNativeDriver: false, friction: 9 }),
-      ]).start();
-    } else {
-      indX.setValue(l.x);
-      indW.setValue(l.w);
+  const openRequests = () => { haptic('tap'); setTab('requests'); setShowFiltered(false); };
+  const closeRequests = () => { haptic('tap'); setTab('chats'); setShowFiltered(false); };
+  const pickChip = (next: 'all' | 'unread' | 'artists' | 'supporters') => { if (next !== chip) haptic('tap'); setChip(next); };
+
+  // The open thread owns the screen: the bottom bar steps aside.
+  useEffect(() => {
+    setChromeImmersive(!!selected);
+    return () => setChromeImmersive(false);
+  }, [!!selected]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (route.params?.view === 'releases') { setReleasesOpen(true); navigation.setParams({ view: undefined }); }
+  }, [route.params?.view]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // ★ Artists around you — loaded only for a first visit (no chats yet).
+  const homeJurisdictionId = (user as any)?.jurisdiction?.jurisdictionId || null;
+  const homeName = (user as any)?.jurisdiction?.name || 'your area';
+  const wantSuggestions = !loading && chats.length === 0;
+  useEffect(() => {
+    if (!wantSuggestions || suggestions.status !== 'idle') return undefined;
+    if (!homeJurisdictionId || !INTERVAL_IDS.weekly) { setSuggestions({ status: 'none', items: [], live: true }); return undefined; }
+    let cancelled = false;
+    setSuggestions((cur) => ({ ...cur, status: 'loading' }));
+    axiosInstance.get(`/v1/awards/standings?type=artist&jurisdictionId=${homeJurisdictionId}&intervalId=${INTERVAL_IDS.weekly}&limit=8`)
+      .then((res) => {
+        if (cancelled) return;
+        const items = (res.data?.entries || [])
+          .filter((e: any) => e.targetId && String(e.targetId) !== String(me))
+          .slice(0, 6)
+          .map((e: any) => ({ id: e.targetId, name: e.name || e.artistName || 'Artist', photoUrl: e.artworkUrl || null, rank: e.rank }));
+        setSuggestions({ status: items.length ? 'ready' : 'none', items, live: res.data?.state === 'LIVE' });
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        console.error('[Messages] artist suggestions failed:', err?.response?.status, err?.message);
+        setSuggestions({ status: 'none', items: [], live: true });
+      });
+    return () => { cancelled = true; };
+  }, [wantSuggestions, suggestions.status, homeJurisdictionId, me]);
+
+  // ★ Accept / Decline right on the request row.
+  const answerRequest = async (c: any, action: 'accept' | 'decline') => {
+    if (requestBusy[c.id]) return;
+    const name = c.otherUsername || 'them';
+    setRequestBusy((b) => ({ ...b, [c.id]: action }));
+    try {
+      await axiosInstance.post(`/v1/conversations/${c.id}/${action}`);
+      haptic(action === 'accept' ? 'success' : 'tap');
+      feedback.success(action === 'accept' ? `You can now message ${name}` : `Request from ${name} declined`);
+      await loadConversations();
+    } catch (err: any) {
+      console.error(`[Messages] ${action} request failed:`, err?.message || err);
+      feedback.error(action === 'accept' ? 'Couldn’t accept this request. Try again.' : 'Couldn’t decline this request. Try again.');
+    } finally {
+      setRequestBusy((b) => { const next = { ...b }; delete next[c.id]; return next; });
     }
-  }, [indX, indW]);
-  useEffect(() => { moveIndicator(tab); }, [tab, moveIndicator]);
-
-  const onTabLayout = (key: string) => (e: LayoutChangeEvent) => {
-    tabLayouts.current[key] = { x: e.nativeEvent.layout.x, w: e.nativeEvent.layout.width };
-    if (key === tab) moveIndicator(key, false);
   };
 
-  const switchTab = (next: 'chats' | 'requests') => {
-    if (next !== tab) haptic('tap');
-    setTab(next);
-    setShowFiltered(false);
-  };
+  // ★ Pin / unpin a chat. Optimistic, rolled back if the server says no.
+  const togglePin = useCallback(async (c: any) => {
+    if (!c || c._draft || c.lane !== 'chats' || pinBusy.current.has(c.id)) return;
+    const pinning = !c.pinnedAt;
+    const name = c.otherUsername || 'this chat';
+    if (pinning && conversationsRef.current.filter((x) => x.lane === 'chats' && x.pinnedAt).length >= PIN_LIMIT) {
+      haptic('error');
+      feedback.info(`You can pin up to ${PIN_LIMIT} chats. Unpin one first.`, { id: 'dm-pin' });
+      return;
+    }
+    const before = c.pinnedAt || null;
+    const setPinnedAt = (value: string | null) => setConversations((prev) => prev.map((x) => (x.id === c.id ? { ...x, pinnedAt: value } : x)));
+    pinBusy.current.add(c.id);
+    setPinnedAt(pinning ? new Date().toISOString() : null);
+    try {
+      const res = await axiosInstance.put(`/v1/conversations/${c.id}/pin`, { pinned: pinning });
+      if (pinning && res.data?.pinnedAt) setPinnedAt(res.data.pinnedAt);
+      haptic('success');
+      feedback.success(pinning ? `Pinned ${name}` : `Unpinned ${name}`, { id: 'dm-pin' });
+    } catch (err: any) {
+      setPinnedAt(before);
+      console.error(`[Messages] ${pinning ? 'pin' : 'unpin'} failed:`, err?.response?.status, err?.message);
+      feedback.error(err?.response?.data?.error || (pinning ? 'Couldn’t pin this chat. Try again.' : 'Couldn’t unpin this chat. Try again.'), { id: 'dm-pin' });
+    } finally {
+      pinBusy.current.delete(c.id);
+    }
+  }, [feedback]);
+
+  const messageArtist = (a: any) => { haptic('tap'); openWithUser({ userId: a.id, username: a.name, photoUrl: a.photoUrl }); };
 
   const pickPerson = (person: PickResult) => {
     setPickerOpen(false);
@@ -313,7 +412,9 @@ const MessageScreen: React.FC = () => {
 
   const subline = loading
     ? ' '
-    : [
+    : conversations.length === 0
+      ? 'No conversations yet'
+      : [
         unreadThreads > 0 ? `${unreadThreads} unread` : 'All caught up',
         requests.length > 0 ? `${requests.length} request${requests.length === 1 ? '' : 's'}` : null,
       ].filter(Boolean).join(' · ');
@@ -324,186 +425,232 @@ const MessageScreen: React.FC = () => {
         <ComposeIcon size={18} tone="on" color="#fff" />
         <Text style={styles.newText}>New message</Text>
       </Pressable>
-      <Pressable onPress={() => navigation.navigate('Find')} style={styles.ghost}>
+      <Pressable onPress={() => openScreen('Find')} style={styles.ghost}>
         <FindIcon size={17} color="rgba(255,255,255,0.8)" />
         <Text style={styles.ghostText}>Find artists near you</Text>
       </Pressable>
     </View>
   );
 
-  return (
-    <View style={styles.root}>
-      <View style={[styles.glow, { backgroundColor: t.glow1 }]} pointerEvents="none" />
-      <View style={styles.head}>
-        <View style={styles.toprow}>
-          <Pressable style={styles.round} onPress={() => (navigation.canGoBack() ? navigation.goBack() : navigation.navigate('Home'))} accessibilityLabel="Back">
-            <ArrowBackIcon size={22} color="#fff" />
-          </Pressable>
-          <Pressable style={styles.round} onPress={() => { haptic('tap'); setSettingsOpen(true); }} accessibilityLabel="Message settings">
-            <SlidersIcon size={22} color="#fff" />
-          </Pressable>
-        </View>
-        <View style={styles.titlerow}>
-          <View style={{ flex: 1 }}>
-            <Text style={styles.title} accessibilityRole="header">Messages</Text>
-            <Text style={styles.sub}>{subline}</Text>
+  const avatarRow = (c: any) => {
+    const unread = c.unreadCount > 0;
+    const typing = !!typingMap[c.id];
+    const online = isOnline(c);
+    const isRequest = c.lane === 'requests';
+    const pinned = !isRequest && !!c.pinnedAt;
+    const busy = requestBusy[c.id];
+    const row = (
+      <Pressable
+        key={c.id}
+        onPressIn={() => prefetchThread(me, c.id)}
+        onPress={() => openExisting(c)}
+        onLongPress={c.lane === 'chats' ? () => { haptic('press'); setPinMenu(c); } : undefined}
+        delayLongPress={480}
+        style={({ pressed }) => [styles.conv, pressed && { backgroundColor: 'rgba(255,255,255,0.05)' }]}
+        accessibilityLabel={`${c.otherUsername || 'Unknown'}${pinned ? ', pinned' : ''}${c.otherJurisdictionName ? `, ${c.otherJurisdictionName}` : ''}${online ? ', active now' : ''}${unread ? `, ${c.unreadCount} unread` : ''}`}
+        accessibilityHint={c.lane === 'chats' ? 'Long-press to pin or unpin' : undefined}
+      >
+        <DmAvatar name={c.otherUsername} photoUrl={c.otherPhotoUrl} ring={c.otherSupportsMe} online={online} />
+        <View style={{ flex: 1, minWidth: 0 }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+            <Text style={[styles.convName, unread && { fontWeight: '800' }]} numberOfLines={1}>{c.otherUsername || 'Unknown'}</Text>
+            {c.otherRole === 'artist' && <VerifiedCheck />}
+            {!!c.otherJurisdictionName && <Text style={styles.place} numberOfLines={1}>{c.otherJurisdictionName}</Text>}
           </View>
-          <Pressable onPress={() => { haptic('tap'); setPickerOpen(true); }} style={({ pressed }) => [styles.newBtn, { backgroundColor: t.primary }, pressed && { transform: [{ scale: 0.95 }] }]} accessibilityLabel="New message">
-            <ComposeIcon size={19} tone="on" color="#fff" />
-            <Text style={styles.newText}>New</Text>
+          <Preview conv={c} typing={typing} accent={t.textAccent} />
+        </View>
+        <View style={styles.side}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+            {pinned && <PinGlyph />}
+            <Text style={[styles.time, unread && { color: t.textAccent }]}>{relativeTime(c.lastMessageAt, now)}</Text>
+          </View>
+          {unread ? (
+            <View style={[styles.badge, { backgroundColor: t.primary }]}><Text style={styles.badgeText}>{c.unreadCount}</Text></View>
+          ) : c.lastMessageSeen ? (
+            <DmAvatar name={c.otherUsername} photoUrl={c.otherPhotoUrl} size={18} />
+          ) : (
+            <View style={{ height: 18 }} />
+          )}
+        </View>
+      </Pressable>
+    );
+    if (!isRequest) return row;
+    return (
+      <View key={c.id}>
+        {row}
+        <View style={styles.reqActions}>
+          <Pressable onPress={() => answerRequest(c, 'accept')} disabled={!!busy} style={[styles.reqBtn, { backgroundColor: t.primary }, !!busy && { opacity: 0.6 }]}>
+            <Text style={styles.reqBtnText}>{busy === 'accept' ? 'Accepting…' : 'Accept'}</Text>
+          </Pressable>
+          <Pressable onPress={() => answerRequest(c, 'decline')} disabled={!!busy} style={[styles.reqBtn, { backgroundColor: 'rgba(255,255,255,0.1)' }, !!busy && { opacity: 0.6 }]}>
+            <Text style={styles.reqBtnText}>{busy === 'decline' ? 'Declining…' : 'Decline'}</Text>
           </Pressable>
         </View>
       </View>
+    );
+  };
 
-      <ScrollView
-        contentContainerStyle={{ paddingBottom: 140 }}
-        keyboardShouldPersistTaps="handled"
-        refreshControl={<RefreshControl refreshing={refreshing} tintColor="#fff" onRefresh={() => { setRefreshing(true); loadConversations(); }} />}
-      >
-        {tab === 'chats' && activeNow.length > 0 && (
-          <View style={styles.active}>
-            <View style={styles.activeLabelRow}>
-              <View style={styles.pulse} />
-              <Text style={styles.activeLabel}>Active now</Text>
-            </View>
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 14, paddingHorizontal: 18 }}>
-              {activeNow.map((c) => (
-                <Pressable key={c.id} onPressIn={() => prefetchThread(me, c.id)} onPress={() => openExisting(c)} style={styles.activeItem} accessibilityLabel={`${c.otherUsername || 'Unknown'}, active now`}>
-                  <DmAvatar name={c.otherUsername} photoUrl={c.otherPhotoUrl} size={62} ring={c.otherSupportsMe} online />
-                  <Text style={styles.activeName} numberOfLines={1}>{(c.otherUsername || 'Unknown').split(' ')[0]}</Text>
-                </Pressable>
-              ))}
-            </ScrollView>
-          </View>
-        )}
-
-        <View style={styles.tabs} accessibilityRole="tablist">
-          <Animated.View style={[styles.tabInd, { backgroundColor: t.soft, borderColor: t.border, left: indX, width: indW }]} />
-          <Pressable onLayout={onTabLayout('chats')} onPress={() => switchTab('chats')} style={styles.tab} accessibilityRole="tab" accessibilityState={{ selected: tab === 'chats' }}>
-            <Text style={[styles.tabText, tab === 'chats' && styles.tabOn]}>Chats</Text>
-          </Pressable>
-          <Pressable onLayout={onTabLayout('requests')} onPress={() => switchTab('requests')} style={styles.tab} accessibilityRole="tab" accessibilityState={{ selected: tab === 'requests' }}>
-            <Text style={[styles.tabText, tab === 'requests' && styles.tabOn]}>Requests</Text>
-            {requests.length > 0 && (
-              <View style={[styles.tabCount, { backgroundColor: t.primary }]}><Text style={styles.tabCountText}>{requests.length}</Text></View>
-            )}
-          </Pressable>
-        </View>
-
-        {tab === 'requests' && showFiltered && (
-          <Pressable style={styles.folder} onPress={() => setShowFiltered(false)}>
-            <ArrowBackIcon size={18} tone="on" color="#fff" />
-            <Text style={styles.folderText}>Filtered requests</Text>
-          </Pressable>
-        )}
-
-        {loading &&
-          [58, 72, 46, 64, 52, 68, 40].map((w) => (
-            <View key={w} style={styles.skelRow}>
-              <View style={styles.skelCircle} />
-              <View style={{ flex: 1, gap: 7 }}>
-                <View style={[styles.skelLine, { width: `${w}%` }]} />
-                <View style={[styles.skelLine, { width: `${Math.min(95, w + 18)}%`, opacity: 0.5 }]} />
-              </View>
-            </View>
-          ))}
-
-        {!loading && laneRows.length === 0 && !(tab === 'chats' && draft) && (
-          tab === 'chats' ? (
-            <View style={styles.empty}>
-              <View style={[styles.emptyIcon, { backgroundColor: t.soft }]}><MessagesIcon size={34} color="#fff" /></View>
-              <Text style={styles.emptyTitle}>No chats <Text style={styles.em}>yet</Text></Text>
-              <Text style={styles.emptySub}>Message an artist near you, or anyone on Unis.</Text>
-              {emptyActions}
+  return (
+    <View style={styles.root}>
+      <View style={[styles.glow, { backgroundColor: t.glow1 }]} pointerEvents="none" />
+      {releasesOpen ? (
+        <NewReleasesView onBack={() => { haptic('tap'); setReleasesOpen(false); }} />
+      ) : (
+        <>
+          {tab === 'requests' ? (
+            <View style={[styles.head, styles.subHead]}>
+              <Pressable style={styles.round} onPress={closeRequests} accessibilityLabel="Back to messages"><ArrowBackIcon size={22} color="#fff" /></Pressable>
+              <Text style={styles.subTitle}>{showFiltered ? 'Filtered requests' : 'Requests'}</Text>
             </View>
           ) : (
-            <View style={styles.empty}>
-              <View style={[styles.emptyIcon, { backgroundColor: 'rgba(255,255,255,0.06)' }]}>
-                {showFiltered ? <FilterIcon size={30} color="#fff" /> : <MessagesIcon size={30} color="#fff" />}
+            <View style={styles.head}>
+              <View style={styles.titlerow}>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.title} accessibilityRole="header">Messages</Text>
+                  <Text style={styles.sub}>
+                    {unreadThreads > 0 && !loading ? <><Text style={{ color: '#fff', fontWeight: '800' }}>{unreadThreads} unread</Text>{subline.replace(/^\d+ unread/, '')}</> : subline}
+                  </Text>
+                </View>
+                <Pressable style={styles.round} onPress={() => { haptic('tap'); setSettingsOpen(true); }} accessibilityLabel="Message settings"><SlidersIcon size={21} color="#fff" /></Pressable>
+                <Pressable onPress={() => { haptic('tap'); setPickerOpen(true); }} style={[styles.round, { backgroundColor: t.primary }]} accessibilityLabel="New message"><ComposeIcon size={19} tone="on" color="#fff" /></Pressable>
               </View>
-              <Text style={styles.emptyTitle}>{showFiltered ? <>Nothing <Text style={styles.em}>filtered</Text></> : <>No <Text style={styles.em}>requests</Text></>}</Text>
-              <Text style={styles.emptySub}>
-                {showFiltered ? 'Bulk and low-quality requests would show up here.' : 'Messages from people you don’t know yet wait here. They never notify you.'}
-              </Text>
+              {conversations.length > 0 || loading ? (
+                <View style={styles.search}>
+                  <SearchIcon size={18} color="rgba(255,255,255,0.6)" />
+                  <TextInput value={filter} onChangeText={setFilter} placeholder="Search messages" placeholderTextColor="rgba(255,255,255,0.4)" style={styles.searchField} autoCorrect={false} returnKeyType="search" accessibilityLabel="Search messages" />
+                  {!!filter && <Pressable onPress={() => setFilter('')} hitSlop={8} accessibilityLabel="Clear search"><CloseIcon size={15} tone="on" color="#fff" /></Pressable>}
+                </View>
+              ) : (
+                <Pressable onPress={() => { haptic('tap'); setPickerOpen(true); }} style={styles.search}>
+                  <SearchIcon size={18} color="rgba(255,255,255,0.6)" />
+                  <Text style={styles.searchPlaceholder}>Search anyone on Unis</Text>
+                </Pressable>
+              )}
             </View>
-          )
-        )}
+          )}
 
-        {!loading && !!filter && laneRows.length > 0 && visible.length === 0 && (
-          <Text style={styles.hint}>No conversations match {'“'}{filter.trim()}{'”'}.</Text>
-        )}
+          <ScrollView
+            contentContainerStyle={{ paddingBottom: lift + 120 }}
+            keyboardShouldPersistTaps="handled"
+            refreshControl={<RefreshControl refreshing={refreshing} tintColor="#fff" onRefresh={() => { setRefreshing(true); loadConversations(); }} />}
+          >
+            {tab === 'chats' && <TeamInviteCards />}
+            {tab === 'chats' && <NewReleasesRow onOpen={() => { haptic('tap'); setReleasesOpen(true); }} />}
 
-        {!loading &&
-          visible.map((c) => {
-            const unread = c.unreadCount > 0;
-            const typing = !!typingMap[c.id];
-            const online = isOnline(c);
-            return (
-              <Pressable
-                key={c.id}
-                onPressIn={() => prefetchThread(me, c.id)}
-                onPress={() => openExisting(c)}
-                style={({ pressed }) => [styles.conv, pressed && { backgroundColor: 'rgba(255,255,255,0.05)' }]}
-                accessibilityLabel={`${c.otherUsername || 'Unknown'}${online ? ', active now' : ''}${unread ? `, ${c.unreadCount} unread` : ''}`}
-              >
-                <DmAvatar name={c.otherUsername} photoUrl={c.otherPhotoUrl} ring={c.otherSupportsMe} online={online} />
+            {tab === 'chats' && !loading && requests.length > 0 && (
+              <Pressable onPress={openRequests} style={[styles.reqCard, { borderColor: rgba(t.primary, 0.5) }]}>
+                <DmAvatar name={requests[0].otherUsername} photoUrl={requests[0].otherPhotoUrl} size={40} />
                 <View style={{ flex: 1, minWidth: 0 }}>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
-                    <Text style={[styles.convName, unread && { fontWeight: '800' }]} numberOfLines={1}>{c.otherUsername || 'Unknown'}</Text>
-                    {c.otherRole === 'artist' && <VerifiedCheck />}
-                  </View>
-                  <Preview conv={c} typing={typing} accent={t.textAccent} />
+                  <Text style={styles.reqTitle}>Message requests</Text>
+                  <Text style={styles.reqSub} numberOfLines={1}>
+                    {requests[0].otherUsername || 'Someone'}{requests.length > 1 ? ` and ${requests.length - 1} other${requests.length > 2 ? 's' : ''} want` : ' wants'} to message you
+                  </Text>
                 </View>
-                <View style={styles.side}>
-                  <Text style={[styles.time, unread && { color: t.textAccent }]}>{relativeTime(c.lastMessageAt, now)}</Text>
-                  {unread ? (
-                    <View style={[styles.badge, { backgroundColor: t.primary }]}><Text style={styles.badgeText}>{c.unreadCount}</Text></View>
-                  ) : c.lastMessageSeen ? (
-                    <DmAvatar name={c.otherUsername} photoUrl={c.otherPhotoUrl} size={18} />
-                  ) : (
-                    <View style={{ height: 18 }} />
-                  )}
-                </View>
+                <View style={[styles.badge, { backgroundColor: t.primary }]}><Text style={styles.badgeText}>{requests.length}</Text></View>
               </Pressable>
-            );
-          })}
+            )}
 
-        {tab === 'requests' && !showFiltered && !loading && (
-          <>
-            {requests.length > 0 && <Text style={styles.note}>They won&rsquo;t know you&rsquo;ve seen a request until you accept it.</Text>}
-            <Pressable style={styles.folder} onPress={() => { haptic('tap'); setShowFiltered(true); }}>
-              <FilterIcon size={19} color="rgba(255,255,255,0.75)" />
-              <Text style={[styles.folderText, { flex: 1 }]}>Filtered requests</Text>
-              <Text style={styles.folderCount}>{filtered.length}</Text>
-            </Pressable>
-          </>
-        )}
-      </ScrollView>
+            {tab === 'chats' && activeNow.length > 0 && (
+              <View style={styles.active}>
+                <View style={styles.activeLabelRow}>
+                  <View style={styles.pulse} />
+                  <Text style={styles.activeLabel}>Active now</Text>
+                </View>
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 14, paddingHorizontal: 18 }}>
+                  {activeNow.map((c) => (
+                    <Pressable key={c.id} onPressIn={() => prefetchThread(me, c.id)} onPress={() => openExisting(c)} style={styles.activeItem} accessibilityLabel={`${c.otherUsername || 'Unknown'}, active now`}>
+                      <DmAvatar name={c.otherUsername} photoUrl={c.otherPhotoUrl} size={62} ring={c.otherSupportsMe} online />
+                      <Text style={styles.activeName} numberOfLines={1}>{(c.otherUsername || 'Unknown').split(' ')[0]}</Text>
+                    </Pressable>
+                  ))}
+                </ScrollView>
+              </View>
+            )}
 
-      {searchOpen ? (
-        <View style={styles.floatInput}>
-          <SearchIcon size={19} color="rgba(255,255,255,0.7)" />
-          <TextInput
-            value={filter}
-            onChangeText={setFilter}
-            placeholder="Search conversations"
-            placeholderTextColor="rgba(255,255,255,0.4)"
-            style={styles.floatField}
-            autoFocus
-            autoCorrect={false}
-            accessibilityLabel="Search conversations"
-          />
-          <Pressable onPress={() => { setSearchOpen(false); setFilter(''); }} hitSlop={8} accessibilityLabel="Close search">
-            <CloseIcon size={17} tone="on" color="#fff" />
-          </Pressable>
-        </View>
-      ) : (
-        conversations.length > 0 && (
-          <Pressable style={styles.float} onPress={() => { haptic('tap'); setSearchOpen(true); }}>
-            <SearchIcon size={19} color="#fff" />
-            <Text style={styles.floatText}>Search</Text>
-          </Pressable>
-        )
+            {tab === 'chats' && !loading && chats.length > 0 && (
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chips} accessibilityRole="tablist">
+                {([['all', 'All', null], ['unread', 'Unread', unreadThreads || null], ['artists', 'Artists', null], ['supporters', 'Supporters', null]] as const).map(([id, label, count]) => (
+                  <Pressable key={id} onPress={() => pickChip(id)} style={[styles.chip, chip === id && { backgroundColor: '#fff', borderColor: '#fff' }]} accessibilityRole="tab" accessibilityState={{ selected: chip === id }}>
+                    <Text style={[styles.chipText, chip === id && { color: '#07090f' }]}>{label}</Text>
+                    {count != null && chip !== id && <View style={[styles.chipCount, { backgroundColor: t.primary }]}><Text style={styles.badgeText}>{count}</Text></View>}
+                  </Pressable>
+                ))}
+              </ScrollView>
+            )}
+
+            {tab === 'requests' && !showFiltered && !loading && requests.length > 0 && (
+              <Text style={styles.note}>People you don’t follow yet. They won’t know you’ve seen it until you accept.</Text>
+            )}
+
+            {loading &&
+              [58, 72, 46, 64, 52, 68, 40].map((w) => (
+                <View key={w} style={styles.skelRow}>
+                  <View style={styles.skelCircle} />
+                  <View style={{ flex: 1, gap: 7 }}>
+                    <View style={[styles.skelLine, { width: `${w}%` }]} />
+                    <View style={[styles.skelLine, { width: `${Math.min(95, w + 18)}%`, opacity: 0.5 }]} />
+                  </View>
+                </View>
+              ))}
+
+            {/* First visit: the artists around you */}
+            {!loading && tab === 'chats' && chats.length === 0 && !draft && (
+              <View style={styles.first}>
+                <Text style={styles.firstTitle}>Say hi to the artists <Text style={styles.em}>around you</Text></Text>
+                <Text style={styles.emptySub}>Tell an artist you like their music. It’s how a lot of Unis friendships start.</Text>
+                {suggestions.status === 'ready' && (
+                  <View style={{ alignSelf: 'stretch', marginTop: 14 }}>
+                    <Text style={styles.suggestLabel}>Top in {homeName} {suggestions.live ? 'this week' : 'last week'}</Text>
+                    {suggestions.items.slice(0, 5).map((a, i) => (
+                      <View key={a.id} style={styles.suggestRow}>
+                        <Text style={styles.suggestRank}>{a.rank || i + 1}</Text>
+                        <DmAvatar name={a.name} photoUrl={a.photoUrl} size={44} />
+                        <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 5, minWidth: 0 }}>
+                          <Text style={styles.convName} numberOfLines={1}>{a.name}</Text>
+                          <VerifiedCheck />
+                        </View>
+                        <Pressable onPress={() => messageArtist(a)} style={[styles.suggestMsg, { backgroundColor: t.primary }]} accessibilityLabel={`Message ${a.name}`}><Text style={styles.reqBtnText}>Message</Text></Pressable>
+                      </View>
+                    ))}
+                  </View>
+                )}
+                {suggestions.status === 'ready' ? (
+                  <Pressable onPress={() => openScreen('Find')} style={styles.ghost}><FindIcon size={17} color="rgba(255,255,255,0.8)" /><Text style={styles.ghostText}>See more artists near you</Text></Pressable>
+                ) : suggestions.status !== 'loading' && emptyActions}
+              </View>
+            )}
+
+            {!loading && tab === 'requests' && laneRows.length === 0 && (
+              <View style={styles.empty}>
+                <View style={[styles.emptyIcon, { backgroundColor: 'rgba(255,255,255,0.06)' }]}>
+                  {showFiltered ? <FilterIcon size={30} color="#fff" /> : <MessagesIcon size={30} color="#fff" />}
+                </View>
+                <Text style={styles.emptyTitle}>{showFiltered ? <>Nothing <Text style={styles.em}>filtered</Text></> : <>No <Text style={styles.em}>requests</Text></>}</Text>
+                <Text style={styles.emptySub}>{showFiltered ? 'Bulk and low-quality requests would show up here.' : 'Messages from people you don’t know yet wait here. They never notify you.'}</Text>
+              </View>
+            )}
+
+            {!loading && laneRows.length > 0 && visible.length === 0 && (
+              <Text style={styles.hint}>{filter.trim() ? `No conversations match “${filter.trim()}”.` : 'Nothing here right now.'}</Text>
+            )}
+
+            {!loading && visible.map(avatarRow)}
+
+            {tab === 'requests' && !showFiltered && !loading && (
+              <Pressable style={styles.folder} onPress={() => { haptic('tap'); setShowFiltered(true); }}>
+                <FilterIcon size={19} color="rgba(255,255,255,0.75)" />
+                <Text style={[styles.folderText, { flex: 1 }]}>Filtered requests</Text>
+                <Text style={styles.folderCount}>{filtered.length}</Text>
+              </Pressable>
+            )}
+            {tab === 'requests' && showFiltered && (
+              <Pressable style={styles.folder} onPress={() => setShowFiltered(false)}>
+                <ArrowBackIcon size={18} tone="on" color="#fff" />
+                <Text style={styles.folderText}>Back to requests</Text>
+              </Pressable>
+            )}
+          </ScrollView>
+        </>
       )}
 
       <Modal visible={!!selected} animationType="slide" onRequestClose={closeThread} statusBarTranslucent>
@@ -526,6 +673,16 @@ const MessageScreen: React.FC = () => {
         )}
       </Modal>
 
+      {/* Pin / Unpin — from a long-press on a chat row */}
+      <Sheet visible={!!pinMenu} onClose={() => setPinMenu(null)} title={pinMenu?.otherUsername || 'Chat'}>
+        {pinMenu && (
+          <Pressable onPress={() => { const c = pinMenu; setPinMenu(null); togglePin(c); }} style={styles.pinItem}>
+            <PinGlyph size={18} color="#fff" />
+            <Text style={styles.pinText}>{pinMenu.pinnedAt ? 'Unpin chat' : 'Pin chat'}</Text>
+          </Pressable>
+        )}
+      </Sheet>
+
       <MessagePickerSheet open={pickerOpen} mode="people" onClose={() => setPickerOpen(false)} onPick={pickPerson} excludeUserId={me} />
       <MessageSettingsSheet open={settingsOpen} onClose={() => setSettingsOpen(false)} onChanged={scheduleRefresh} />
     </View>
@@ -533,6 +690,30 @@ const MessageScreen: React.FC = () => {
 };
 
 const styles = StyleSheet.create({
+  subHead: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingBottom: 6 },
+  subTitle: { color: '#fff', fontSize: 24, fontWeight: '800' },
+  place: { color: 'rgba(255,255,255,0.45)', fontSize: 12, flexShrink: 1 },
+  search: { flexDirection: 'row', alignItems: 'center', gap: 8, height: 44, paddingHorizontal: 14, borderRadius: 22, backgroundColor: 'rgba(255,255,255,0.07)', marginTop: 12, marginBottom: 4 },
+  searchField: { flex: 1, color: '#fff', fontSize: 15 },
+  searchPlaceholder: { color: 'rgba(255,255,255,0.45)', fontSize: 15 },
+  reqCard: { flexDirection: 'row', alignItems: 'center', gap: 12, marginHorizontal: 18, marginTop: 12, padding: 12, borderRadius: 16, borderWidth: 1, backgroundColor: 'rgba(255,255,255,0.04)' },
+  reqTitle: { color: '#fff', fontSize: 15, fontWeight: '800' },
+  reqSub: { color: 'rgba(255,255,255,0.6)', fontSize: 12.5, marginTop: 1 },
+  chips: { gap: 8, paddingHorizontal: 18, marginTop: 14, marginBottom: 4 },
+  chip: { flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 14, height: 34, borderRadius: 17, borderWidth: 1, borderColor: 'rgba(255,255,255,0.16)' },
+  chipText: { color: '#fff', fontSize: 13.5, fontWeight: '700' },
+  chipCount: { minWidth: 18, height: 18, borderRadius: 9, paddingHorizontal: 5, alignItems: 'center', justifyContent: 'center' },
+  reqActions: { flexDirection: 'row', gap: 10, paddingLeft: 86, paddingRight: 18, marginTop: -4, marginBottom: 8 },
+  reqBtn: { flex: 1, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center' },
+  reqBtnText: { color: '#fff', fontSize: 13.5, fontWeight: '800' },
+  first: { alignItems: 'center', paddingHorizontal: 18, paddingTop: 30, gap: 8 },
+  firstTitle: { color: '#fff', fontSize: 24, fontWeight: '800', textAlign: 'center' },
+  suggestLabel: { color: 'rgba(255,255,255,0.55)', fontSize: 12, fontWeight: '800', textTransform: 'uppercase', letterSpacing: 0.8, marginBottom: 6 },
+  suggestRow: { flexDirection: 'row', alignItems: 'center', gap: 12, paddingVertical: 8 },
+  suggestRank: { width: 18, color: 'rgba(255,255,255,0.6)', fontSize: 15, fontWeight: '800', textAlign: 'center' },
+  suggestMsg: { height: 34, paddingHorizontal: 14, borderRadius: 17, alignItems: 'center', justifyContent: 'center' },
+  pinItem: { flexDirection: 'row', alignItems: 'center', gap: 12, height: 52, paddingHorizontal: 12, borderRadius: 12 },
+  pinText: { color: '#fff', fontSize: 16, fontWeight: '700' },
   root: { flex: 1, backgroundColor: '#07090f' },
   glow: { position: 'absolute', top: -120, left: -80, width: 320, height: 320, borderRadius: 160 },
   head: { paddingHorizontal: 18, paddingTop: 8 },

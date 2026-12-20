@@ -33,7 +33,7 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { useNavigation, useRoute } from '@react-navigation/native';
 import * as Clipboard from 'expo-clipboard';
 import {
-  BarChart3, Clock, DollarSign, Edit3, ExternalLink, FileText, Heart, Music, Play, ShieldCheck,
+  BarChart3, Clock, DollarSign, Edit3, ExternalLink, FileText, Heart, MoreHorizontal, Music, Play, Plus, ShieldCheck,
   SlidersHorizontal, Trash2, Trophy, Upload, Video, Vote,
 } from 'lucide-react-native';
 import { usePlayer } from '../context/PlayerContext';
@@ -68,6 +68,16 @@ import SongSalesModal from '../components/SongSalesModal';
 import RevenueSection from '../components/RevenueSection';
 import PhoneVerificationModal from '../components/PhoneVerificationModal';
 import ArtistHomeTab from '../components/ArtistHomeTab';
+import { useTeam } from '../context/TeamContext';
+import TeamSwitcher from '../components/TeamSwitcher';
+import TeamPanel from '../components/TeamPanel';
+import NewReleaseWizard from '../components/NewReleaseWizard';
+import LiveStanding, { PlaybackSettingsCard } from '../components/LiveStanding';
+import ReleaseAlertSettings from '../components/ReleaseAlertSettings';
+import AnnounceWinsSetting from '../components/AnnounceWinsSetting';
+import Sheet from '../components/ui/Sheet';
+import { RELEASE_TYPE_LABEL } from '../utils/releases';
+import { openScreen } from '../navigation/navigationRef';
 
 const backimage = require('../../assets/randomrapper.jpeg');
 
@@ -185,7 +195,24 @@ const ArtistVideos: React.FC<{ artistId: string; onUpload: () => void; refreshKe
 };
 
 const ArtistDashboardScreen: React.FC = () => {
-  const { user, loading: authLoading, refreshUser } = useAuth();
+  const { user: authUser, loading: authLoading, refreshUser } = useAuth();
+
+  // ★ Artist teams: a manager or viewer works on the artist's page with their
+  //   own account (context/TeamContext, utils/teamActing). Everything below
+  //   reads `user` as the artist whose page is open; the backend runs the
+  //   dashboard requests as that artist (TeamActAsFilter).
+  const { acting, managing, loaded: teamLoaded, startActing } = useTeam();
+  const user: any = acting && authUser
+    ? { userId: acting.artistId, username: acting.username, photoUrl: acting.photoUrl, role: 'artist', phoneVerified: true, visitor: false }
+    : authUser;
+  const onTeam = !!(acting && authUser);
+  const canEdit = !onTeam || acting?.role === 'MANAGER';
+
+  // A listener who only helps run other artists' pages lands on the first one.
+  useEffect(() => {
+    if (!authUser || acting || !teamLoaded) return;
+    if ((authUser as any).role !== 'artist' && managing.length > 0) startActing(managing[0]);
+  }, [authUser, acting, teamLoaded, managing, startActing]);
   const { requestPlay } = usePlayer();
   const navigation = useNavigation<any>();
   const route = useRoute<any>();
@@ -259,6 +286,19 @@ const ArtistDashboardScreen: React.FC = () => {
   const [videosRefreshKey, setVideosRefreshKey] = useState(0);
   const [links, setLinks] = useState<Record<string, string>>(() => Object.fromEntries(LINK_FIELDS.map((f) => [f.key, ''])));
   const [savingLinks, setSavingLinks] = useState(false);
+  const [releases, setReleases] = useState<any[]>([]);
+  const [releaseWizard, setReleaseWizard] = useState<{ release: any | null } | null>(null);
+  const [releaseMenu, setReleaseMenu] = useState<any>(null);
+  const [announceWins, setAnnounceWins] = useState(true);
+
+  const fetchReleases = useCallback(async (userId: string) => {
+    try {
+      const res = await axiosInstance.get(`/v1/releases/artist/${userId}`);
+      setReleases(Array.isArray(res.data) ? res.data : []);
+    } catch {
+      setReleases([]);
+    }
+  }, []);
 
   const fetchCore = useCallback(async (userId: string) => {
     setCoreLoading(true);
@@ -276,6 +316,7 @@ const ArtistDashboardScreen: React.FC = () => {
       setReferralCode(summary?.referralCode || null);
       setSupportedArtist(summary?.supportedArtist || null);
       setPendingSupportedArtist(summary?.pendingSupportedArtist || null);
+      setAnnounceWins(summary?.settings?.announceWins !== false);
       setSongs(songsRes.data || []);
       setDefaultSong(defaultSongRes.data);
       setTotalPlays(profile.totalPlays || 0);
@@ -353,7 +394,8 @@ const ArtistDashboardScreen: React.FC = () => {
     fetchStats(user.userId);
     fetchAwards(user.userId);
     fetchSongAwards(user.userId);
-  }, [user?.userId, authLoading, fetchCore, fetchStats, fetchAwards, fetchSongAwards]);
+    fetchReleases(user.userId);
+  }, [user?.userId, authLoading, fetchCore, fetchStats, fetchAwards, fetchSongAwards, fetchReleases]);
 
   useEffect(() => {
     if (!userProfile) return;
@@ -613,9 +655,79 @@ const ArtistDashboardScreen: React.FC = () => {
 
   const openArtistPage = () => navigation.navigate('Home', { screen: 'Artist', params: { artistId: user.userId } });
 
+  // ── Releases ──
+  const openReleaseEditor = async (rel: any) => {
+    setReleaseMenu(null);
+    try {
+      const res = await axiosInstance.get(`/v1/releases/${rel.releaseId}`);
+      const detail = res.data?.release || rel;
+      setReleaseWizard({ release: { ...detail, trackIds: (res.data?.tracks || []).map((x: any) => x.songId || x.id) } });
+    } catch {
+      showToast("Couldn't open that release. Try again.", 'error');
+    }
+  };
+  const removeRelease = async (rel: any) => {
+    setReleaseMenu(null);
+    const ok = await feedback.confirm({
+      title: `Take down ${rel.title}?`,
+      message: 'Its songs stay on your page as singles, with all their plays, likes and votes.',
+      confirmLabel: 'Take down',
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await axiosInstance.delete(`/v1/releases/${rel.releaseId}`);
+      showToast(`Took down ${rel.title}`, 'success');
+      fetchReleases(user.userId);
+      refetchSongs();
+    } catch {
+      showToast("Couldn't take down that release. Try again.", 'error');
+    }
+  };
+  const renderReleases = () => (
+    <Panel title={<Text style={styles.panelTitle}>Releases <Text style={styles.count}>{releases.length}</Text></Text>}>
+      {releases.length === 0 ? (
+        <Text style={styles.rowSub}>
+          {songs.length === 0
+            ? 'Upload a song first, then group your songs into an album, EP or mixtape.'
+            : 'Group your songs into an album, EP, mixtape or single. Each song keeps its own plays, likes and votes.'}
+        </Text>
+      ) : releases.map((rel) => (
+        <View key={rel.releaseId} style={styles.relRow}>
+          {rel.coverUrl ? <Image source={{ uri: buildUrl(rel.coverUrl) || undefined }} style={styles.relArt} /> : <View style={[styles.relArt, { backgroundColor: t.soft }]} />}
+          <Pressable onPress={() => openScreen('Release', { releaseId: rel.releaseId })} style={{ flex: 1, minWidth: 0 }} accessibilityRole="button">
+            <Text style={styles.rowTitle} numberOfLines={1}>{rel.title}</Text>
+            <Text style={styles.rowSub}>{(RELEASE_TYPE_LABEL as any)[rel.type] || 'Release'} · {rel.trackCount} song{rel.trackCount === 1 ? '' : 's'}</Text>
+          </Pressable>
+          <Text style={styles.relLive}>Live</Text>
+          {canEdit && (
+            <Pressable onPress={() => setReleaseMenu(rel)} style={styles.iconBtn} accessibilityLabel={`Options for ${rel.title}`}><MoreHorizontal size={18} color="#fff" /></Pressable>
+          )}
+        </View>
+      ))}
+    </Panel>
+  );
+
   // ── Panels ──
   const renderMusic = () => (
     <>
+      {canEdit && (
+        <View style={styles.row}>
+          <Pressable
+            style={[styles.primary, { backgroundColor: t.primary, opacity: songs.length === 0 ? 0.5 : 1 }]}
+            onPress={() => setReleaseWizard({ release: null })}
+            disabled={songs.length === 0}
+            accessibilityHint={songs.length === 0 ? 'Upload a song first' : undefined}
+          >
+            <Plus size={16} color="#fff" />
+            <Text style={styles.primaryText}>New release</Text>
+          </Pressable>
+          <Pressable style={styles.ghost} onPress={() => setShowUploadWizard(true)}>
+            <Text style={styles.ghostText}>Upload a song</Text>
+          </Pressable>
+        </View>
+      )}
+      {renderReleases()}
       <Panel
         title={<Text style={styles.panelTitle}>Songs <Text style={styles.count}>{songs.length}</Text></Text>}
         right={
@@ -768,6 +880,12 @@ const ArtistDashboardScreen: React.FC = () => {
 
   const renderRaces = () => (
     <>
+      <LiveStanding
+        variant="hero"
+        artistId={user.userId}
+        jurisdictionId={userProfile.jurisdiction?.jurisdictionId}
+        placeName={userProfile.jurisdiction?.name || userProfile.jurisdictionName}
+      />
       <View style={styles.tiles}>
         {[
           ['Score', fmt(userProfile.score)],
@@ -904,9 +1022,13 @@ const ArtistDashboardScreen: React.FC = () => {
     return (
       <>
         <Text style={styles.settingsTitle}>Settings</Text>
+        {isArtistRole && !onTeam && <TeamPanel owner={{ username: displayName, photoUrl: userProfile?.photoUrl }} />}
         <Panel title={<Text style={styles.panelTitle}>Color <Em>theme</Em></Text>}>
-          <ThemePicker userId={user.userId} />
+          <ThemePicker userId={authUser?.userId || user.userId} />
         </Panel>
+        {!onTeam && <ReleaseAlertSettings />}
+        {isArtistRole && !onTeam && <AnnounceWinsSetting userId={user.userId} initial={announceWins} />}
+        <PlaybackSettingsCard />
         <Panel title={<Text style={styles.panelTitle}>You <Em>support</Em></Text>}>
           {supportedArtist ? (
             <ImageBackground source={supportImg ? { uri: supportImg } : backimage} style={styles.supportCard} imageStyle={{ borderRadius: 18 }}>
@@ -994,6 +1116,11 @@ const ArtistDashboardScreen: React.FC = () => {
             supportersCount={supporters}
             onGoTab={goToTab}
             onViewPage={openArtistPage}
+            jurisdictionId={userProfile.jurisdiction?.jurisdictionId}
+            placeName={userProfile.jurisdiction?.name || userProfile.jurisdictionName}
+            releases={releases}
+            songs={songs}
+            canEdit={canEdit}
           />
         );
     }
@@ -1005,6 +1132,7 @@ const ArtistDashboardScreen: React.FC = () => {
       <ScrollView ref={scrollRef} contentContainerStyle={{ padding: 16, paddingBottom: 140 }} stickyHeaderIndices={[1]} keyboardShouldPersistTaps="handled">
         {/* Header */}
         <View style={styles.head}>
+          <TeamSwitcher me={authUser as any} />
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
             {hasOwnPhoto ? (
               <Image source={displayPhoto} style={styles.headAvatar} />
@@ -1020,10 +1148,12 @@ const ArtistDashboardScreen: React.FC = () => {
             </View>
           </View>
           <View style={[styles.row, { marginTop: 14 }]}>
-            <Pressable style={[styles.primary, { backgroundColor: t.primary }]} onPress={() => setShowUploadWizard(true)}>
-              <Upload size={15} color="#fff" />
-              <Text style={styles.primaryText}>Upload</Text>
-            </Pressable>
+            {canEdit && (
+              <Pressable style={[styles.primary, { backgroundColor: t.primary }]} onPress={() => setShowUploadWizard(true)}>
+                <Upload size={15} color="#fff" />
+                <Text style={styles.primaryText}>Upload</Text>
+              </Pressable>
+            )}
             <Pressable style={styles.ghost} onPress={openArtistPage}><Text style={styles.ghostText}>View my page</Text></Pressable>
             <Pressable
               style={[styles.gear, activeTab === 'settings' && { backgroundColor: t.soft, borderColor: t.border }]}
@@ -1060,6 +1190,24 @@ const ArtistDashboardScreen: React.FC = () => {
       </ScrollView>
 
       {/* Wizards and modals */}
+      <NewReleaseWizard
+        open={!!releaseWizard}
+        release={releaseWizard?.release || null}
+        songs={songs}
+        onClose={() => setReleaseWizard(null)}
+        onUploadNew={canEdit ? () => setShowUploadWizard(true) : undefined}
+        followerCount={followers}
+        onSaved={() => { fetchReleases(user.userId); refetchSongs(); }}
+      />
+      <Sheet visible={!!releaseMenu} onClose={() => setReleaseMenu(null)} title={releaseMenu?.title}>
+        {releaseMenu && (
+          <View style={{ gap: 4 }}>
+            <Pressable onPress={() => openReleaseEditor(releaseMenu)} style={styles.menuRow}><Text style={styles.menuText}>Edit release</Text></Pressable>
+            <Pressable onPress={() => { const r = releaseMenu; setReleaseMenu(null); openScreen('Release', { releaseId: r.releaseId }); }} style={styles.menuRow}><Text style={styles.menuText}>View page</Text></Pressable>
+            <Pressable onPress={() => removeRelease(releaseMenu)} style={styles.menuRow}><Text style={[styles.menuText, { color: '#ff8a8a' }]}>Take down</Text></Pressable>
+          </View>
+        )}
+      </Sheet>
       {showUploadWizard && (
         <UploadWizard
           visible={showUploadWizard}
@@ -1122,6 +1270,11 @@ const ArtistDashboardScreen: React.FC = () => {
 };
 
 const styles = StyleSheet.create({
+  relRow: { flexDirection: 'row', alignItems: 'center', gap: 12, paddingVertical: 8 },
+  relArt: { width: 52, height: 52, borderRadius: 8 },
+  relLive: { color: '#4ade80', fontSize: 12, fontWeight: '800' },
+  menuRow: { height: 50, borderRadius: 12, paddingHorizontal: 12, justifyContent: 'center' },
+  menuText: { color: '#fff', fontSize: 15.5, fontWeight: '700' },
   root: { flex: 1, backgroundColor: '#07090f' },
   glow: { position: 'absolute', top: -140, right: -100, width: 360, height: 360, borderRadius: 180 },
   center: { flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: '#07090f' },

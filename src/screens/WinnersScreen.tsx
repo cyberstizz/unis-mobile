@@ -1,186 +1,29 @@
-// ============================================================================
-// WinnersScreen.tsx — mobile port of web `winnersTimelinePage.jsx`
-//
-// The full archive: /jurisdiction/:name/winners on web, route 'Winners' here.
+// src/screens/WinnersScreen.tsx
+// The old full archive route ('Winners', web /jurisdiction/:name/winners).
+// Since Dec 2026 the archive is the Charts screen's Winners tab (web
+// chartsRedirects.jsx), so this route forwards there with the same filters.
 // Params: { jurisdiction, jurisdictionId?, interval?, category? }
-// Interval/category params are validated against allow-lists, same as the web
-// page's query-param handling.
-//
-// Resolves the jurisdiction UUID once (when the caller didn't pass it) so
-// switching intervals never re-runs the byName lookup.
-//
-// AD SLOT — on web a sticky right rail; on mobile the shared <AdSlot /> as a
-// banner beneath the timeline.
-// ============================================================================
+import React, { useEffect } from 'react';
+import { StyleSheet, View } from 'react-native';
+import { useNavigation, useRoute } from '@react-navigation/native';
+import { placeKey } from '../utils/winners';
+import { openScreen } from '../navigation/navigationRef';
+import UnisLoader from '../components/UnisLoader';
 
-import React, { useState, useEffect } from 'react';
-import {
-  View,
-  Text,
-  StyleSheet,
-  ScrollView,
-  TouchableOpacity,
-} from 'react-native';
-import { LinearGradient } from 'expo-linear-gradient';
-import { useRoute, useNavigation } from '@react-navigation/native';
-import Svg, { Path } from 'react-native-svg';
-import AdSlot from '../components/AdSlot';
+const INTERVAL_KEY: Record<string, string> = { day: 'daily', week: 'weekly', month: 'monthly', quarter: 'quarterly', midterm: 'midterm', year: 'annual' };
 
-import { useAuth } from '../context/AuthContext';
-import axiosInstance from '../services/axiosInstance';
-import WinnersTimeline from '../components/WinnersTimeline';
-
-const THEME_HEX: Record<string, string> = {
-  blue: '#163387',
-  orange: '#C44B0A',
-  red: '#B51C24',
-  green: '#0F7A3E',
-  purple: '#4A1A8C',
-  yellow: '#C49A0A',
-  dianna: '#5d4703',
-};
-const getThemeHex = (theme?: string): string =>
-  THEME_HEX[theme || 'blue'] || THEME_HEX.blue;
-
-const hexToRgba = (hex: string, alpha: number): string => {
-  const h = hex.replace('#', '');
-  const full = h.length === 3 ? h.split('').map((c) => c + c).join('') : h;
-  const n = parseInt(full, 16);
-  return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${alpha})`;
-};
-
-const BG = '#07090f';
-const INK = '#ffffff';
-const INK_3 = 'rgba(255,255,255,0.5)';
-const INK_4 = 'rgba(255,255,255,0.32)';
-const ETCH = 'rgba(255,255,255,0.08)';
-
-const VALID_INTERVALS = ['day', 'week', 'month', 'quarter', 'midterm', 'year'] as const;
-const VALID_CATEGORIES = ['song', 'artist'] as const;
-
-type IntervalValue = (typeof VALID_INTERVALS)[number];
-type CategoryValue = (typeof VALID_CATEGORIES)[number];
-
-const ChevronLeft = ({ color }: { color: string }) => (
-  <Svg width={18} height={18} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth={2}>
-    <Path d="M15 18l-6-6 6-6" strokeLinecap="round" strokeLinejoin="round" />
-  </Svg>
-);
-
-const WinnersScreen: React.FC = () => {
+export default function WinnersScreen() {
   const route = useRoute<any>();
-  const navigation = useNavigation<any>();
-  const { theme } = useAuth();
-  const accent = getThemeHex(theme);
-
-  const jurName =
-    route.params?.jurisdiction || route.params?.jurisdictionName || 'Downtown Harlem';
-  const passedId: string | null = route.params?.jurisdictionId || null;
-
-  const intervalParam = route.params?.interval;
-  const categoryParam = route.params?.category;
-
-  const initialInterval: IntervalValue = VALID_INTERVALS.includes(intervalParam)
-    ? intervalParam
-    : 'week';
-  const initialCategory: CategoryValue = VALID_CATEGORIES.includes(categoryParam)
-    ? categoryParam
-    : 'song';
-
-  const [jurId, setJurId] = useState<string | null>(passedId);
-
+  const nav = useNavigation<any>();
   useEffect(() => {
-    if (passedId) {
-      setJurId(passedId);
-      return;
-    }
+    const p = route.params || {};
+    const period = INTERVAL_KEY[p.interval] || (Object.values(INTERVAL_KEY).includes(p.interval) ? p.interval : 'weekly');
+    const type = p.category === 'artist' ? 'artist' : 'song';
+    const place = placeKey(p.jurisdiction || p.jurisdictionName) || undefined;
+    if (nav.canGoBack()) nav.goBack();
+    openScreen('Charts', { tab: 'winners', period, type, place });
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  return <View style={styles.root}><UnisLoader label="Opening winners..." /></View>;
+}
 
-    let active = true;
-
-    axiosInstance
-      .get(`/v1/jurisdictions/byName/${encodeURIComponent(jurName)}`)
-      .then((res) => {
-        if (!active) return;
-        const body = res.data;
-        const first = Array.isArray(body) ? body[0] : body;
-        if (first?.jurisdictionId) setJurId(first.jurisdictionId);
-      })
-      .catch((err) =>
-        console.error('[WinnersScreen] byName lookup failed:', err?.message || err)
-      );
-
-    return () => {
-      active = false;
-    };
-  }, [jurName, passedId]);
-
-  return (
-    <View style={styles.screen}>
-      <ScrollView contentContainerStyle={styles.scroll} showsVerticalScrollIndicator={false}>
-        <TouchableOpacity
-          style={styles.back}
-          onPress={() =>
-            navigation.navigate('Jurisdiction', { jurisdictionName: jurName })
-          }
-          accessibilityRole="button"
-          accessibilityLabel={`Back to ${jurName}`}
-        >
-          <ChevronLeft color={INK_3} />
-          <Text style={styles.backText}>Back to {jurName}</Text>
-        </TouchableOpacity>
-
-        <WinnersTimeline
-          jurisdiction={jurName}
-          jurisdictionId={jurId}
-          initialInterval={initialInterval}
-          initialCategory={initialCategory}
-          variant="full"
-          initialCount={5}
-          pageSize={5}
-        />
-
-        {/* The ad space: a local sponsor or a Unis card (none for Unis Plus). */}
-        <AdSlot placement="winners" />
-      </ScrollView>
-    </View>
-  );
-};
-
-const styles = StyleSheet.create({
-  screen: { flex: 1, backgroundColor: BG },
-  scroll: { padding: 16, paddingBottom: 120 },
-
-  back: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    paddingVertical: 10,
-    marginBottom: 8,
-    alignSelf: 'flex-start',
-  },
-  backText: { color: INK_3, fontSize: 14, fontWeight: '700' },
-
-  adSlot: {
-    marginTop: 32,
-    minHeight: 180,
-    borderRadius: 18,
-    borderWidth: 1,
-    borderStyle: 'dashed',
-    borderColor: 'rgba(255,255,255,0.14)',
-    backgroundColor: 'rgba(255,255,255,0.022)',
-    overflow: 'hidden',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  adInner: { alignItems: 'center', gap: 8, padding: 20 },
-  adLabel: { color: INK_3, fontSize: 11, fontWeight: '800', letterSpacing: 2 },
-  adNote: {
-    maxWidth: 220,
-    color: INK_4,
-    fontSize: 11,
-    lineHeight: 16,
-    textAlign: 'center',
-  },
-});
-
-export default WinnersScreen;
+const styles = StyleSheet.create({ root: { flex: 1, backgroundColor: '#07090f', alignItems: 'center', justifyContent: 'center' } });

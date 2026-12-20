@@ -38,6 +38,8 @@ import ChangePasswordWizard from '../components/Changepasswordwizard';
 import ReferralCodeCard from '../components/ReferralCodeCard';
 import SocialLinksSection from '../components/SocialLinkssection';
 import ThemePicker from '../components/ThemePicker';
+import ReleaseAlertSettings from '../components/ReleaseAlertSettings';
+import { PlaybackSettingsCard } from '../components/LiveStanding';
 import AccountSettings from '../components/AccountSettings';
 import CollapsibleSection from '../components/CollapsibleSection';
 import VoteHistorySection from '../components/VoteHistorySection';
@@ -487,6 +489,10 @@ const ProfileScreen: React.FC = () => {
           */}
           <ThemePicker userId={user.userId} />
         </CollapsibleSection>
+
+        {/* Release alerts and playback (web profile.jsx, Dec 2026) */}
+        <ReleaseAlertSettings accountEmailsOff={(settings as any)?.emailNotifications === false} />
+        <PlaybackSettingsCard />
 
         {/* ============== ACCOUNT (toggles) ============== */}
         <CollapsibleSection

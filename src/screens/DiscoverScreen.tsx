@@ -1,1011 +1,690 @@
-// src/screens/DiscoverScreen.tsx
+// src/screens/DiscoverScreen.tsx — mobile port of web src/DiscoverPage.jsx
+// (Scout, Sketch, Ship, Dec 2026).
 //
-// Mobile port of the web DiscoverPage. Behaviour is 1:1 with web:
-//   • Three jurisdictions — Harlem (parent, rolls up its children server-side),
-//     Uptown Harlem, Downtown Harlem. No "Everywhere".
-//   • "All" shows one horizontal rail per type; a single type shows a grid.
-//   • 10 at a time, "Show more" pulls the next 10 by offset.
-//   • Playlists, users and songs all come from /v1/search (search_all v4, which
-//     has the recursive jurisdiction rollup). Videos come from the media
-//     endpoints because they are not in the search index.
-//   • Play goes through requestPlay → PlayChoiceModal. This screen NEVER counts
-//     a play; Player.tsx owns the 15s/25% gate.
-//   • Theme-aware via useAuth().theme → THEME_HEX, matching SongScreen and
-//     EarningsScreen.
-
-import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
-import {
-  View,
-  Text,
-  StyleSheet,
-  ScrollView,
-  TouchableOpacity,
-  TextInput,
-  Image,
-  ActivityIndicator,
-  Modal,
-  Pressable,
-  Dimensions,
-  useWindowDimensions,
-} from 'react-native';
-import { useRoute, useNavigation } from '@react-navigation/native';
-import AdSlot from '../components/AdSlot';
-import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
-
+// Browse (no search):
+//   "Discover in <place>" with the place as a picker, one search box that
+//   searches that place, chips (All · People · Playlists · Songs), then on All:
+//     • Browse by sound — big tiles, biggest sound first, real song counts
+//     • Rising this week — the place's song standings (falls back to its songs)
+//     • Playlists from <place> — community playlists set to the place +
+//       public playlists made by people who live there
+//     • Artists to know — the place's artist standings (falls back to people)
+//   A shelf with nothing in it is left out.
+//
+// Search (the box is focused, or has text):
+//   • Empty box → recent searches (this device only).
+//   • Text → one Top result (an exact song title beats an artist or playlist),
+//     then Songs, People, Playlists and lyric matches.
+//
+// Route params: { q?, type? ('user' | 'playlist' | 'song'), jid? }.
+// Discover never counts plays: requestPlay hands songs to the Player.
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Image, Keyboard, Modal, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View, useWindowDimensions } from 'react-native';
+import { useRoute } from '@react-navigation/native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { LinearGradient } from 'expo-linear-gradient';
+import Svg, { Path } from 'react-native-svg';
 import axiosInstance from '../services/axiosInstance';
 import { buildUrl } from '../utils/buildUrl';
-import { JURISDICTION_IDS } from '../utils/IdMappings';
-import { useAuth } from '../context/AuthContext';
 import { usePlayer } from '../context/PlayerContext';
+import { useAuth } from '../context/AuthContext';
+import { useFeedback } from '../context/FeedbackContext';
+import { JURISDICTION_IDS } from '../utils/IdMappings';
+import { useTaxonomy, GENRE_ORDER } from '../utils/taxonomy';
+import { fetchStandings, playEntry } from '../utils/standings';
+import deviceStore from '../utils/deviceStore';
+import { openScreen } from '../navigation/navigationRef';
+import useScrollToTop from '../hooks/useScrollToTop';
+import { useUnisTheme, rgba } from '../theme/unisTheme';
+import { useBottomBarLift } from '../utils/bottomBar';
+import AdSlot from '../components/AdSlot';
+import { LyricMatchesSection } from '../components/LyricMatches';
+import { SERIF } from '../components/ui/kit';
 
-// ─── Theme — mirrors web --unis-primary / ThemePicker / SongScreen ────────────
-const THEME_HEX: Record<string, string> = {
-  blue: '#163387',
-  orange: '#C44B0A',
-  red: '#B51C24',
-  green: '#0F7A3E',
-  purple: '#4A1A8C',
-  yellow: '#C49A0A',
-  dianna: '#5d4703',
-};
-const getThemeHex = (theme?: string): string => THEME_HEX[theme || 'blue'] || THEME_HEX.blue;
-
-const hexToRgba = (hex: string, alpha: number): string => {
-  const h = hex.replace('#', '');
-  const r = parseInt(h.substring(0, 2), 16);
-  const g = parseInt(h.substring(2, 4), 16);
-  const b = parseInt(h.substring(4, 6), 16);
-  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
-};
-
-// Static surfaces, matching the web page's dark token layer.
-const BG = '#07090F';
-const SURFACE = '#0D1018';
-const SURFACE_2 = '#11141D';
-const BORDER = 'rgba(255,255,255,0.08)';
-const BORDER_HI = 'rgba(255,255,255,0.14)';
-const TEXT = '#FFFFFF';
-const TEXT_2 = 'rgba(255,255,255,0.78)';
-const TEXT_3 = 'rgba(255,255,255,0.55)';
-const TEXT_4 = 'rgba(255,255,255,0.35)';
-
-// ─── Constants — kept in step with the web page ──────────────────────────────
-type TypeKey = 'all' | 'user' | 'playlist' | 'song' | 'video';
-
-const TYPES: { key: TypeKey; label: string }[] = [
-  { key: 'all', label: 'All' },
-  { key: 'user', label: 'Users' },
-  { key: 'playlist', label: 'Playlists' },
-  { key: 'song', label: 'Songs' },
-  { key: 'video', label: 'Videos' },
-];
-
-const RAIL_TYPES: TypeKey[] = ['user', 'playlist', 'song', 'video'];
-const RAIL_LIMIT = 10;
-const GRID_LIMIT = 10;
-
-const RAIL_TITLES: Record<string, string> = {
-  all: 'Everything',
-  user: 'Users',
-  playlist: 'Playlists',
-  song: 'Songs',
-  video: 'Videos',
-};
-
-// Harlem is the parent and resolves to the union of its children server-side
-// (search_all v4 rolls the hierarchy up), so it needs no special handling here.
-// There is deliberately no "Everywhere": every user belongs to a child
-// jurisdiction, so they are always reachable by selecting a scope they're in.
-type Scope = { id: string; name: string; level: string };
-
-const SCOPE_OPTIONS: Scope[] = [
-  { id: JURISDICTION_IDS.harlem, name: 'Harlem', level: 'Uptown + Downtown' },
-  { id: JURISDICTION_IDS['uptown-harlem'], name: 'Uptown Harlem', level: 'Neighborhood' },
-  { id: JURISDICTION_IDS['downtown-harlem'], name: 'Downtown Harlem', level: 'Neighborhood' },
+const CHIPS = [{ key: 'all', label: 'All' }, { key: 'user', label: 'People' }, { key: 'playlist', label: 'Playlists' }, { key: 'song', label: 'Songs' }];
+const SHELF_LIMIT = 10;
+const GRID_LIMIT = 12;
+const RESULT_LIMIT = 6;
+const RECENT_KEY = 'unis:discover:recent';
+const RECENT_MAX = 8;
+const SCOPE_OPTIONS = [
+  { id: JURISDICTION_IDS.harlem, name: 'Harlem' },
+  { id: JURISDICTION_IDS['uptown-harlem'], name: 'Uptown Harlem' },
+  { id: JURISDICTION_IDS['downtown-harlem'], name: 'Downtown Harlem' },
 ];
 const DEFAULT_SCOPE = SCOPE_OPTIONS[0];
-const scopeById = (id?: string | null): Scope | null =>
-  id ? SCOPE_OPTIONS.find((o) => o.id === id) || null : null;
+const scopeById = (id?: string | null) => (id ? SCOPE_OPTIONS.find((o) => o.id === id) || null : null);
+const MIN_SONGS_FOR_TILE = 3;
+const TILE_PAINTS = [['#b3261e', '#3d0a10'], ['#c46b0a', '#4a2205'], ['#2457c9', '#0b1d4d'], ['#8a1f6b', '#2e0a26'], ['#17646e', '#062628'], ['#7a5a10', '#2a1f05'], ['#4a1a8c', '#1a0a33'], ['#1f7a4a', '#082a19']];
+const COVER_PAINTS = [['#c08cf7', '#5a2bb8'], ['#6fd0ff', '#2457c9'], ['#ffd36e', '#c46b0a'], ['#f58bd0', '#8a1f6b'], ['#7ee0d6', '#17646e'], ['#8fa2ff', '#2d2f8f'], ['#9be38a', '#1f7a4a'], ['#f6a36b', '#d9365d']];
 
-// Videos are the only type whose endpoint has no limit/offset, so that grid
-// pages in memory. Everything else pages server-side.
-const CLIENT_PAGED = new Set<TypeKey>(['video']);
+const msToSecs = (ms: any) => { const v = Number(ms); return Number.isFinite(v) && v > 0 ? Math.round(v / 1000) : null; };
+const fmtCount = (n: any) => { const v = Number(n) || 0; return v >= 1000 ? `${(v / 1000).toFixed(v >= 10000 ? 0 : 1)}K` : `${v}`; };
+const plural = (n: number, one: string, many: string) => `${fmtCount(n)} ${n === 1 ? one : many}`;
+const norm = (s: any) => String(s || '').trim().toLowerCase();
+const capital = (s: string) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : s);
+const placeSlug = (name: string) => String(name || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
 
-// ─── Result shape ────────────────────────────────────────────────────────────
-interface Result {
-  id: string;
-  name: string;
-  subtitle: string;
-  type: string;
-  artworkUrl: string | null;
-  score: number;
-  extra?: Record<string, any>;
-}
-
-type Buckets = Record<string, Result[]>;
-const EMPTY_BUCKETS: Buckets = { user: [], playlist: [], song: [], video: [] };
-
-// ─── Helpers ─────────────────────────────────────────────────────────────────
-// Durations are MILLISECONDS at every source (Song.duration and Video.duration
-// are both `Integer // in milliseconds`). Converted once here, at the edge.
-const msToSecs = (ms: any): number | null => {
-  const v = Number(ms);
-  return Number.isFinite(v) && v > 0 ? Math.round(v / 1000) : null;
+const normalizeSearchResult = (r: any) => (!r || r.extra?.duration == null ? r : { ...r, extra: { ...r.extra, duration: msToSecs(r.extra.duration) } });
+const fetchSearch = async ({ q, type, jurisdictionId, limit, offset = 0 }: { q: string; type: string; jurisdictionId: string | null; limit: number; offset?: number }) => {
+  const p = [`q=${encodeURIComponent(q || '')}`, `type=${type || 'all'}`, `limit=${limit}`, `offset=${offset}`];
+  if (jurisdictionId) p.push(`jurisdictionId=${jurisdictionId}`);
+  const res = await axiosInstance.get(`/v1/search?${p.join('&')}`);
+  return (res.data?.results || []).map(normalizeSearchResult);
 };
-
-const fmtDuration = (secs: number | null | undefined): string | null => {
-  const s = Number(secs);
-  if (!Number.isFinite(s) || s <= 0) return null;
-  const m = Math.floor(s / 60);
-  const r = Math.floor(s % 60);
-  return `${m}:${r.toString().padStart(2, '0')}`;
-};
-
-const fmtCount = (n: any): string => {
-  const v = Number(n) || 0;
-  if (v >= 1000) return `${(v / 1000).toFixed(v >= 10000 ? 0 : 1)}k`;
-  return `${v}`;
-};
-
-// ─── Normalisers ─────────────────────────────────────────────────────────────
-const normalizeSearchResult = (r: any): Result => {
-  if (!r || r.extra?.duration == null) return r;
-  return { ...r, extra: { ...r.extra, duration: msToSecs(r.extra.duration) } };
-};
-
-const normalizeVideo = (v: any): Result => ({
-  id: v.videoId,
-  name: v.title,
-  subtitle: v.artist?.username || 'Unknown artist',
-  type: 'video',
-  artworkUrl: v.artworkUrl || null,
-  score: v.playCount ?? v.score ?? 0,
-  extra: {
-    duration: msToSecs(v.duration),
-    jurisdiction: v.jurisdiction?.name || null,
-  },
+const normalizePlaylist = (p: any) => ({
+  id: p.playlistId, name: p.name, subtitle: p.creatorName || '', type: 'playlist', artworkUrl: p.coverImageUrl || null,
+  mosaic: (p.firstFourArtworks || []).map(buildUrl).filter(Boolean), extra: { songCount: p.songCount ?? null, followers: p.followerCount ?? 0 },
 });
-
-// ─── Fetchers ────────────────────────────────────────────────────────────────
-interface FetchOpts {
-  q: string;
-  type: TypeKey;
-  jurisdictionId: string | null;
-  limit: number;
-  offset: number;
-}
-
-const fetchSearch = async (opts: FetchOpts): Promise<Result[]> => {
-  const params: Record<string, string> = {
-    q: opts.q || '',
-    type: opts.type,
-    limit: String(opts.limit),
-    offset: String(opts.offset),
-  };
-  if (opts.jurisdictionId) params.jurisdictionId = opts.jurisdictionId;
-
-  const res = await axiosInstance.get('/v1/search', { params });
-  const items = (res.data?.results || []).map(normalizeSearchResult);
-  console.log(
-    `[Discover] search type=${opts.type} q="${opts.q}" scope=${opts.jurisdictionId} → ${items.length} result(s)`
-  );
-  return items;
+const fetchPlacePlaylists = async ({ jurisdictionId, limit, offset = 0 }: { jurisdictionId: string; limit: number; offset?: number }) => {
+  const res = await axiosInstance.get(`/v1/playlists/place/${jurisdictionId}?limit=${limit}&offset=${offset}`);
+  return (Array.isArray(res.data) ? res.data : []).map(normalizePlaylist);
 };
-
-const fetchVideos = async (opts: FetchOpts): Promise<Result[]> => {
-  const url = opts.jurisdictionId
-    ? `/v1/media/videos/jurisdiction/${opts.jurisdictionId}`
-    : '/v1/media/videos/recent';
-
-  const res = await axiosInstance.get(url, { params: { limit: 100 } });
-  const items = (Array.isArray(res.data) ? res.data : []).map(normalizeVideo);
-  console.log(`[Discover] videos scope=${opts.jurisdictionId} → ${items.length} result(s)`);
-
-  // The video endpoints take no text query — filter in memory so the Videos
-  // rail still responds to the search field.
-  const needle = (opts.q || '').trim().toLowerCase();
-  if (!needle) return items;
-  return items.filter(
-    (v: Result) =>
-      v.name?.toLowerCase().includes(needle) || v.subtitle?.toLowerCase().includes(needle)
-  );
+const fetchGrid = (o: any) => (o.type === 'playlist' ? fetchPlacePlaylists(o) : fetchSearch(o));
+const readRecents = (): any[] => {
+  try { const v = JSON.parse(deviceStore.getItem(RECENT_KEY) || '[]'); return Array.isArray(v) ? v.filter((r) => r && typeof r.text === 'string').slice(0, RECENT_MAX) : []; } catch { return []; }
 };
+const writeRecents = (list: any[]) => deviceStore.setItem(RECENT_KEY, JSON.stringify(list.slice(0, RECENT_MAX)));
+const roleOf = (item: any) => (item.extra?.role === 'listener' || item.type === 'listener' ? 'listener' : 'artist');
+const personLine = (item: any) => `${roleOf(item) === 'artist' ? 'Artist' : 'Listener'}${item.extra?.level ? ` · ${capital(String(item.extra.level).toLowerCase())}` : ''}`;
 
-const fetchByType = (opts: FetchOpts): Promise<Result[]> =>
-  opts.type === 'video' ? fetchVideos(opts) : fetchSearch(opts);
+const SearchGlyph: React.FC<{ size?: number }> = ({ size = 18 }) => <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="#fff" strokeWidth={2} strokeLinecap="round"><Path d="M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-4-4" /></Svg>;
+const PlayGlyph: React.FC<{ size?: number; color?: string }> = ({ size = 14, color = '#07090f' }) => <Svg width={size} height={size} viewBox="0 0 24 24"><Path d="M8 5.5v13l11-6.5z" fill={color} /></Svg>;
+const CloseGlyph = () => <Svg width={16} height={16} viewBox="0 0 24 24" fill="none" stroke="#fff" strokeWidth={2} strokeLinecap="round"><Path d="M6 6l12 12M18 6L6 18" /></Svg>;
 
-// ─── Cards ───────────────────────────────────────────────────────────────────
-const AVATAR = 84;
-
-const UserCard: React.FC<{ item: Result; width: number; onOpen: (i: Result) => void }> = ({
-  item,
-  width,
-  onOpen,
-}) => {
-  const role = item.extra?.role === 'listener' || item.type === 'listener' ? 'listener' : 'artist';
-  const tier = String(item.extra?.level || 'silver').toLowerCase();
-  const art = buildUrl(item.artworkUrl);
-  const initial = (item.name || '?').charAt(0).toUpperCase();
-  const ringColor =
-    tier === 'platinum' ? '#EEF2F8' : tier === 'gold' ? '#F7E58A' : '#D3DAE4';
-
-  return (
-    <TouchableOpacity
-      style={[styles.userCard, { width }]}
-      onPress={() => onOpen(item)}
-      accessibilityRole="button"
-      accessibilityLabel={`${item.name}, ${role === 'artist' ? 'Artist' : 'Listener'}, ${tier} tier`}
-    >
-      <View
-        style={[
-          styles.avatarRing,
-          {
-            borderColor: role === 'listener' ? BORDER_HI : ringColor,
-            borderWidth: role === 'listener' ? 2 : 3,
-          },
-        ]}
-      >
-        {art ? (
-          <Image source={{ uri: art }} style={styles.avatarImg} />
-        ) : (
-          <View style={[styles.avatarImg, styles.avatarFallback]}>
-            <Text style={styles.avatarInitial}>{initial}</Text>
-          </View>
-        )}
+const Art: React.FC<{ src?: string | null; label: string; size: number; round?: boolean; fallback?: number; radius?: number }> = ({ src, label, size, round, fallback = 0, radius = 10 }) => {
+  const [broken, setBroken] = useState(false);
+  const shape = { width: size, height: size, borderRadius: round ? size / 2 : radius, overflow: 'hidden' as const };
+  if (!src || broken) {
+    const pair = COVER_PAINTS[fallback % COVER_PAINTS.length];
+    return (
+      <View style={[shape, styles.center]}>
+        <LinearGradient colors={pair as any} start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }} style={StyleSheet.absoluteFill} />
+        <Text style={[styles.initial, { fontSize: size * 0.36 }]}>{(label || '?').trim().charAt(0).toUpperCase()}</Text>
       </View>
-      <Text style={styles.userRole} numberOfLines={1}>
-        {role === 'artist' ? 'ARTIST' : 'LISTENER'} · {tier.toUpperCase()}
-      </Text>
-      <Text style={styles.userName} numberOfLines={1}>
-        {item.name}
-      </Text>
-      <Text style={styles.userPoints}>◆ {fmtCount(item.score)}</Text>
-    </TouchableOpacity>
-  );
+    );
+  }
+  return <Image source={{ uri: src }} style={shape} onError={() => setBroken(true)} />;
 };
-
-const PlaylistCard: React.FC<{ item: Result; width: number; onOpen: (i: Result) => void }> = ({
-  item,
-  width,
-  onOpen,
-}) => {
-  const art = buildUrl(item.artworkUrl);
-  const count = item.extra?.songCount;
+const PlaylistCover: React.FC<{ item: any; index: number; size: number }> = ({ item, index, size }) => {
+  const cover = buildUrl(item.artworkUrl);
+  if (cover) return <Art src={cover} label={item.name} size={size} fallback={index} />;
+  const tiles: string[] = item.mosaic || [];
   return (
-    <TouchableOpacity
-      style={[styles.plCard, { width, height: width }]}
-      onPress={() => onOpen(item)}
-      accessibilityRole="button"
-      accessibilityLabel={`Playlist ${item.name}`}
-    >
-      {art ? (
-        <Image source={{ uri: art }} style={StyleSheet.absoluteFill as any} />
-      ) : (
-        <View style={[StyleSheet.absoluteFill as any, { backgroundColor: SURFACE_2 }]} />
-      )}
-      <View style={styles.plScrim} />
-      <View style={styles.plMeta}>
-        <Text style={styles.plTitle} numberOfLines={1}>
-          {item.name}
-        </Text>
-        <Text style={styles.plCount} numberOfLines={1}>
-          {item.subtitle}
-          {count != null ? ` · ${count} tracks` : ''}
-        </Text>
-      </View>
-    </TouchableOpacity>
-  );
-};
-
-const SongCard: React.FC<{
-  item: Result;
-  width: number;
-  accent: string;
-  onOpen: (i: Result) => void;
-  onPlay: (i: Result) => void;
-}> = ({ item, width, accent, onOpen, onPlay }) => {
-  const art = buildUrl(item.artworkUrl);
-  const dur = fmtDuration(item.extra?.duration);
-  return (
-    <View style={{ width }}>
-      <TouchableOpacity
-        style={[styles.songArt, { width, height: width }]}
-        onPress={() => onOpen(item)}
-        accessibilityRole="button"
-        accessibilityLabel={`Open ${item.name} by ${item.subtitle || 'unknown artist'}`}
-      >
-        {art ? (
-          <Image source={{ uri: art }} style={StyleSheet.absoluteFill as any} />
-        ) : (
-          <View style={[StyleSheet.absoluteFill as any, { backgroundColor: SURFACE_2 }]} />
-        )}
-        {dur && (
-          <View style={styles.durPill}>
-            <Text style={styles.durText}>{dur}</Text>
-          </View>
-        )}
-      </TouchableOpacity>
-
-      {/* Sibling of the card, never nested inside it — the play control has to
-          be its own accessible element. */}
-      <TouchableOpacity
-        style={[styles.playFab, { backgroundColor: accent }]}
-        onPress={() => onPlay(item)}
-        accessibilityRole="button"
-        accessibilityLabel={`Play ${item.name}`}
-      >
-        <Text style={styles.playGlyph}>▶</Text>
-      </TouchableOpacity>
-
-      <TouchableOpacity onPress={() => onOpen(item)}>
-        <Text style={styles.songTitle} numberOfLines={1}>
-          {item.name}
-        </Text>
-      </TouchableOpacity>
-      <View style={styles.songRow}>
-        <Text style={styles.songArtist} numberOfLines={1}>
-          {item.subtitle}
-        </Text>
-        {item.score > 0 && (
-          <View style={[styles.playsPill, { backgroundColor: hexToRgba(accent, 0.18) }]}>
-            <Text style={[styles.playsText, { color: accent }]}>▸ {fmtCount(item.score)}</Text>
-          </View>
-        )}
-      </View>
+    <View style={{ width: size, height: size, borderRadius: 10, overflow: 'hidden', flexDirection: 'row', flexWrap: 'wrap' }}>
+      {[0, 1, 2, 3].map((i) => (tiles[i]
+        ? <Image key={i} source={{ uri: tiles[i] }} style={{ width: size / 2, height: size / 2 }} />
+        : <LinearGradient key={i} colors={COVER_PAINTS[(index + i * 2) % COVER_PAINTS.length] as any} style={{ width: size / 2, height: size / 2 }} />))}
     </View>
   );
 };
 
-const VideoCard: React.FC<{ item: Result; width: number; onOpen: (i: Result) => void }> = ({
-  item,
-  width,
-  onOpen,
-}) => {
-  const art = buildUrl(item.artworkUrl);
-  const dur = fmtDuration(item.extra?.duration);
-  const h = Math.round((width * 9) / 16);
-  return (
-    <TouchableOpacity
-      style={{ width }}
-      onPress={() => onOpen(item)}
-      accessibilityRole="button"
-      accessibilityLabel={`Play video ${item.name} by ${item.subtitle || 'unknown artist'}`}
-    >
-      <View style={[styles.vidFrame, { width, height: h }]}>
-        {art ? (
-          <Image source={{ uri: art }} style={StyleSheet.absoluteFill as any} />
-        ) : (
-          <View style={[StyleSheet.absoluteFill as any, { backgroundColor: SURFACE_2 }]} />
-        )}
-        <View style={styles.vidPlayWrap}>
-          <View style={styles.vidPlayCircle}>
-            <Text style={styles.playGlyph}>▶</Text>
-          </View>
-        </View>
-        {dur && (
-          <View style={[styles.durPill, { left: undefined, right: 8 }]}>
-            <Text style={styles.durText}>{dur}</Text>
-          </View>
-        )}
-      </View>
-      <Text style={styles.songTitle} numberOfLines={1}>
-        {item.name}
-      </Text>
-      <Text style={styles.songArtist} numberOfLines={1}>
-        {item.subtitle}
-      </Text>
-    </TouchableOpacity>
-  );
-};
-
-// ─── Screen ──────────────────────────────────────────────────────────────────
-const DiscoverScreen: React.FC = () => {
-  const navigation = useNavigation<NativeStackNavigationProp<any>>();
-  const { user, theme } = useAuth();
-  const { requestPlay } = usePlayer();
-  const { width: winWidth } = useWindowDimensions();
-
-  const accent = getThemeHex(theme);
-
-  const [activeType, setActiveType] = useState<TypeKey>('all');
-  // Deep links: { q } from the header search, { jid, jname } from a
-  // listener's "Find similar", { type } from the search results page.
+export default function DiscoverScreen() {
   const route = useRoute<any>();
+  const t = useUnisTheme();
+  const insets = useSafeAreaInsets();
+  const lift = useBottomBarLift();
+  const { width } = useWindowDimensions();
+  const { requestPlay } = usePlayer();
+  const { user, authLoaded } = useAuth() as any;
+  const feedback = useFeedback();
+  const scrollRef = useScrollToTop('Discover');
+
+  const [chip, setChip] = useState(CHIPS.some((c) => c.key === route.params?.type) ? route.params.type : 'all');
   const [inputValue, setInputValue] = useState<string>(route.params?.q || '');
   const [query, setQuery] = useState<string>(route.params?.q || '');
-  const [scope, setScope] = useState<Scope>(() => scopeById(route.params?.jid) || DEFAULT_SCOPE);
-  const scopeFromParams = useRef(Boolean(scopeById(route.params?.jid)));
+  const [searchOpen, setSearchOpen] = useState(Boolean(route.params?.q));
+  const [scope, setScope] = useState<{ id: string; name: string } | null>(() => scopeById(route.params?.jid));
+  const [scopeResolved, setScopeResolved] = useState(() => Boolean(scopeById(route.params?.jid)));
+  const [recents, setRecents] = useState(readRecents);
+  const [placeMenu, setPlaceMenu] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [reloadKey, setReloadKey] = useState(0);
+  const inputRef = useRef<TextInput>(null);
+  const scopeId = scope?.id || null;
+  const scopeName = scope?.name || DEFAULT_SCOPE.name;
+
+  // New route params (Home "See all", a sound tile's place) take over.
   useEffect(() => {
     const p = route.params || {};
-    if (typeof p.q === 'string') { setInputValue(p.q); setQuery(p.q.trim()); }
-    const known = scopeById(p.jid);
-    if (known) { scopeFromParams.current = true; setScope(known); }
-    if (p.type && ['all', 'user', 'song', 'playlist', 'video'].includes(p.type)) setActiveType(p.type as TypeKey);
+    if (p.type && CHIPS.some((c) => c.key === p.type)) setChip(p.type);
+    if (p.jid && scopeById(p.jid)) { setScope(scopeById(p.jid)); setScopeResolved(true); }
+    if (p.q) { setInputValue(p.q); setQuery(p.q); setSearchOpen(true); }
   }, [route.params]);
-  const [scopeOpen, setScopeOpen] = useState(false);
 
-  const [buckets, setBuckets] = useState<Buckets>(EMPTY_BUCKETS);
-  const [gridItems, setGridItems] = useState<Result[]>([]);
-  const [gridHasMore, setGridHasMore] = useState(false);
-  const [loading, setLoading] = useState(false);
-  const [loadingMore, setLoadingMore] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const clientPageRef = useRef<Result[]>([]);
-  // Monotonic request id — guards against a slow "Show more" landing after the
-  // query or scope has already moved on.
-  const reqIdRef = useRef(0);
-
-  // Card widths. Rails are fixed-width and scroll; grids are two-up.
-  const gutter = 16;
-  const gridCols = 2;
-  const gridW = Math.floor((winWidth - gutter * 2 - gutter * (gridCols - 1)) / gridCols);
-  const railW = { user: 110, playlist: 150, song: 150, video: 230 } as Record<string, number>;
-
-  // ── default scope from the signed-in user's jurisdiction ──
-  // AuthContext already holds the full profile — no second profile fetch.
   useEffect(() => {
-    if (scopeFromParams.current) return;
-    const jid = (user as any)?.jurisdiction?.jurisdictionId;
+    if (scopeResolved || authLoaded === false) return;
+    const jid = user?.jurisdiction?.jurisdictionId;
     const known = scopeById(jid);
-    if (known) {
-      console.log(`[Discover] scope resolved from profile → ${known.name}`);
-      setScope(known);
-    }
-  }, [user]);
+    if (known) setScope(known);
+    else if (jid) setScope({ id: jid, name: user.jurisdiction.name || 'your area' });
+    else setScope(DEFAULT_SCOPE);
+    setScopeResolved(true);
+  }, [authLoaded, user, scopeResolved]);
 
-  // ── debounce the input into the effective query ──
+  useEffect(() => { const id = setTimeout(() => setQuery(inputValue.trim()), 300); return () => clearTimeout(id); }, [inputValue]);
+  const searching = searchOpen || Boolean(query);
+
+  // Browse by sound
+  const { taxonomy } = useTaxonomy();
+  const [subgenreCounts, setSubgenreCounts] = useState<any[]>([]);
   useEffect(() => {
-    const t = setTimeout(() => setQuery(inputValue.trim()), 300);
-    return () => clearTimeout(t);
-  }, [inputValue]);
+    if (!scopeResolved || !scopeId) { setSubgenreCounts([]); return undefined; }
+    let active = true;
+    axiosInstance.get(`/v1/taxonomy/counts?jurisdictionId=${scopeId}&min=${MIN_SONGS_FOR_TILE}`)
+      .then((res) => { if (active) setSubgenreCounts(Array.isArray(res.data) ? res.data : []); })
+      .catch((err) => { console.error('[Discover] sound counts failed:', err); if (active) setSubgenreCounts([]); });
+    return () => { active = false; };
+  }, [scopeId, scopeResolved, reloadKey]);
+  const sounds = useMemo(() => {
+    if (!taxonomy) return [];
+    const counts = new Map(subgenreCounts.map((c) => [c.subgenreId, c.songs]));
+    return taxonomy.subgenres
+      .filter((sg) => (counts.get(sg.subgenreId) || 0) >= MIN_SONGS_FOR_TILE)
+      .map((sg) => ({ ...sg, songs: counts.get(sg.subgenreId) as number }))
+      .sort((a: any, b: any) => b.songs - a.songs || GENRE_ORDER.indexOf(a.genreId) - GENRE_ORDER.indexOf(b.genreId) || (a.sortOrder || 0) - (b.sortOrder || 0));
+  }, [taxonomy, subgenreCounts]);
 
-  // ── main fetch ──
+  // The All shelves
+  const [shelves, setShelves] = useState<any>({ loading: true, rising: [], risingRanked: true, playlists: [], artists: [], artistsRanked: true });
   useEffect(() => {
-    const reqId = ++reqIdRef.current;
-    const isCurrent = () => reqIdRef.current === reqId;
+    if (!scopeResolved || !scopeId || searching || chip !== 'all') return undefined;
+    let active = true;
+    setShelves((s: any) => ({ ...s, loading: true }));
+    const safe = <T,>(p: Promise<T>) => p.catch((err) => { console.error('[Discover] shelf failed:', err); return null; });
+    Promise.all([
+      safe(fetchStandings({ type: 'song', jurisdictionId: scopeId, period: 'weekly', limit: SHELF_LIMIT })),
+      safe(fetchPlacePlaylists({ jurisdictionId: scopeId, limit: SHELF_LIMIT })),
+      safe(fetchStandings({ type: 'artist', jurisdictionId: scopeId, period: 'weekly', limit: SHELF_LIMIT })),
+    ]).then(async ([songBoard, playlists, artistBoard]: any[]) => {
+      let rising = (songBoard?.entries || []).filter((e: any) => e.points > 0);
+      let artists = (artistBoard?.entries || []).filter((e: any) => e.points > 0);
+      const risingRanked = rising.length > 0;
+      const artistsRanked = artists.length > 0;
+      const [songsFallback, peopleFallback] = await Promise.all([
+        risingRanked ? null : safe(fetchSearch({ q: '', type: 'song', jurisdictionId: scopeId, limit: SHELF_LIMIT })),
+        artistsRanked ? null : safe(fetchSearch({ q: '', type: 'user', jurisdictionId: scopeId, limit: SHELF_LIMIT })),
+      ]);
+      if (!risingRanked) rising = songsFallback || [];
+      if (!artistsRanked) artists = peopleFallback || [];
+      if (active) setShelves({ loading: false, rising, risingRanked, playlists: playlists || [], artists, artistsRanked });
+    });
+    return () => { active = false; };
+  }, [scopeId, scopeResolved, searching, chip, reloadKey]);
 
-    setLoading(true);
-    setError(null);
+  // Chip grids
+  const [grid, setGrid] = useState<{ loading: boolean; items: any[]; more: boolean; error: string | null }>({ loading: false, items: [], more: false, error: null });
+  const [gridRetry, setGridRetry] = useState(0);
+  const gridReq = useRef(0);
+  useEffect(() => {
+    if (!scopeResolved || !scopeId || searching || chip === 'all') return;
+    const id = ++gridReq.current;
+    setGrid({ loading: true, items: [], more: false, error: null });
+    fetchGrid({ q: '', type: chip, jurisdictionId: scopeId, limit: GRID_LIMIT, offset: 0 })
+      .then((items: any[]) => { if (id === gridReq.current) setGrid({ loading: false, items, more: items.length === GRID_LIMIT, error: null }); })
+      .catch((err: any) => { console.error(`[Discover] ${chip} grid failed:`, err); if (id === gridReq.current) setGrid({ loading: false, items: [], more: false, error: "This list didn't load." }); });
+  }, [chip, scopeId, scopeResolved, searching, gridRetry, reloadKey]);
+  const [gridLoadingMore, setGridLoadingMore] = useState(false);
+  const loadMoreGrid = useCallback(() => {
+    const id = gridReq.current;
+    setGridLoadingMore(true);
+    fetchGrid({ q: '', type: chip, jurisdictionId: scopeId, limit: GRID_LIMIT, offset: grid.items.length })
+      .then((items: any[]) => { if (id === gridReq.current) setGrid((g) => ({ ...g, items: [...g.items, ...items], more: items.length === GRID_LIMIT })); })
+      .catch((err: any) => { console.error('[Discover] load more failed:', err); if (id === gridReq.current) setGrid((g) => ({ ...g, more: false })); })
+      .finally(() => setGridLoadingMore(false));
+  }, [chip, scopeId, grid.items.length]);
 
-    if (activeType === 'all') {
-      Promise.all(
-        RAIL_TYPES.map((type) =>
-          fetchByType({ q: query, type, jurisdictionId: scope.id, limit: RAIL_LIMIT, offset: 0 })
-            .then((items) => [type, items.slice(0, RAIL_LIMIT), null] as const)
-            .catch((err) => {
-              console.error(`[Discover] rail "${type}" failed:`, err?.message || err);
-              return [type, [] as Result[], err] as const;
-            })
-        )
-      ).then((triples) => {
-        if (!isCurrent()) return;
-        const next: Buckets = { ...EMPTY_BUCKETS };
-        triples.forEach(([type, items]) => {
-          next[type] = items;
-        });
-        setBuckets(next);
-        // One dead rail shouldn't blank the page.
-        setError(triples.every(([, , e]) => e) ? "We couldn't load Discover just now." : null);
-        setLoading(false);
-      });
-      return;
-    }
+  // Search results
+  const [results, setResults] = useState<{ loading: boolean; songs: any[]; people: any[]; playlists: any[]; error: string | null }>({ loading: false, songs: [], people: [], playlists: [], error: null });
+  const [lyricCount, setLyricCount] = useState(0);
+  const resultReq = useRef(0);
+  useEffect(() => {
+    if (!query || !scopeResolved) { setResults({ loading: false, songs: [], people: [], playlists: [], error: null }); return; }
+    const id = ++resultReq.current;
+    setResults((r) => ({ ...r, loading: true, error: null }));
+    const typed = (type: string) => fetchSearch({ q: query, type, jurisdictionId: scopeId, limit: RESULT_LIMIT }).catch((err) => { console.error(`[Discover] search ${type} failed:`, err); return null; });
+    Promise.all([typed('song'), typed('user'), typed('playlist')]).then(([songs, people, playlists]) => {
+      if (id !== resultReq.current) return;
+      const failed = songs === null && people === null && playlists === null;
+      setResults({ loading: false, songs: songs || [], people: people || [], playlists: playlists || [], error: failed ? "Search didn't load. Check your connection and try again." : null });
+    });
+  }, [query, scopeId, scopeResolved]);
+  const topResult = useMemo(() => {
+    const q = norm(query);
+    if (!q) return null;
+    const all = [...results.songs, ...results.people, ...results.playlists];
+    return results.songs.find((s) => norm(s.name) === q) || all.find((x) => norm(x.name) === q)
+      || results.songs.find((s) => norm(s.name).startsWith(q)) || all.find((x) => norm(x.name).startsWith(q))
+      || results.songs[0] || results.people[0] || results.playlists[0] || null;
+  }, [query, results]);
+  const songRows = results.songs.filter((s) => s !== topResult).slice(0, 4);
+  const peopleRow = results.people.filter((p) => p !== topResult);
+  const playlistRow = results.playlists.filter((p) => p !== topResult);
+  const nothingFound = !!query && !results.loading && !results.error && !topResult && lyricCount === 0;
 
-    clientPageRef.current = [];
-    fetchByType({ q: query, type: activeType, jurisdictionId: scope.id, limit: GRID_LIMIT, offset: 0 })
-      .then((items) => {
-        if (!isCurrent()) return;
-        if (CLIENT_PAGED.has(activeType)) {
-          clientPageRef.current = items;
-          setGridItems(items.slice(0, GRID_LIMIT));
-          setGridHasMore(items.length > GRID_LIMIT);
-        } else {
-          setGridItems(items);
-          setGridHasMore(items.length === GRID_LIMIT);
-        }
-        setLoading(false);
-      })
-      .catch((err) => {
-        if (!isCurrent()) return;
-        console.error(`[Discover] grid "${activeType}" failed:`, err?.message || err);
-        setGridItems([]);
-        setGridHasMore(false);
-        setError("We couldn't load these results.");
-        setLoading(false);
-      });
-  }, [activeType, query, scope.id]);
+  // Recents
+  const remember = useCallback((entry: any) => setRecents((list) => {
+    const next = [entry, ...list.filter((r) => !(r.text === entry.text && r.kind === entry.kind))].slice(0, RECENT_MAX);
+    writeRecents(next);
+    return next;
+  }), []);
+  const forget = (entry: any) => setRecents((list) => { const next = list.filter((r) => r !== entry); writeRecents(next); return next; });
+  const clearRecents = () => { setRecents([]); writeRecents([]); };
+  const rememberItem = useCallback((item: any) => {
+    const kind = item.type === 'song' ? 'song' : item.type === 'playlist' ? 'playlist' : roleOf(item);
+    const sub = kind === 'song' ? `Song · ${item.subtitle || ''}` : kind === 'playlist' ? `Playlist${item.subtitle ? ` · ${item.subtitle}` : ''}` : capital(kind);
+    remember({ kind, text: item.name, sub, art: item.artworkUrl || null });
+  }, [remember]);
 
-  const showMore = useCallback(() => {
-    const reqId = reqIdRef.current;
-    const isCurrent = () => reqIdRef.current === reqId;
-
-    if (CLIENT_PAGED.has(activeType)) {
-      setGridItems((prev) => {
-        const next = clientPageRef.current.slice(0, prev.length + GRID_LIMIT);
-        setGridHasMore(clientPageRef.current.length > next.length);
-        return next;
-      });
-      return;
-    }
-
-    const nextOffset = gridItems.length;
-    setLoadingMore(true);
-    fetchSearch({ q: query, type: activeType, jurisdictionId: scope.id, limit: GRID_LIMIT, offset: nextOffset })
-      .then((items) => {
-        if (!isCurrent()) {
-          console.log('[Discover] discarded a stale show-more response');
-          return;
-        }
-        setGridItems((prev) => [...prev, ...items]);
-        setGridHasMore(items.length === GRID_LIMIT);
-      })
-      .catch((err) => {
-        console.error('[Discover] show more failed:', err?.message || err);
-        if (isCurrent()) setGridHasMore(false);
-      })
-      .finally(() => setLoadingMore(false));
-  }, [activeType, query, scope.id, gridItems.length]);
-
-  // ── navigation + play ──
-  const openItem = useCallback(
-    (item: Result) => {
-      switch (item.type) {
-        case 'artist':
-          navigation.navigate('Artist', { artistId: item.id });
-          break;
-        case 'listener':
-          navigation.navigate('Profile', { userId: item.id });
-          break;
-        case 'song':
-          navigation.navigate('Song', { songId: item.id });
-          break;
-        case 'playlist':
-          navigation.navigate('Playlists', { playlistId: item.id });
-          break;
-        case 'video':
-          navigation.navigate('Song', { videoId: item.id, type: 'video' });
-          break;
-        case 'jurisdiction':
-          navigation.navigate('Jurisdiction', { jurisdictionId: item.id });
-          break;
-        default:
-          console.warn(`[Discover] no route for type "${item.type}"`);
-      }
-    },
-    [navigation]
-  );
-
-  const playSong = useCallback(
-    async (item: Result) => {
-      try {
-        const res = await axiosInstance.get(`/v1/media/song/${item.id}`);
-        const s = res.data || {};
-        const full = buildUrl(s.fileUrl);
-        const art = buildUrl(s.artworkUrl) || buildUrl(item.artworkUrl);
-        // requestPlay ONLY — it raises PlayChoiceModal, and Player.tsx owns
-        // play tracking behind the 15s/25% gate. Counting here would credit
-        // points for plays the user cancelled or merely queued.
-        requestPlay({
-          type: 'song',
-          id: item.id,
-          songId: item.id,
-          url: full,
-          fileUrl: full,
-          title: s.title || item.name,
-          artist: s.artist || item.subtitle,
-          artistId: s.artistId || item.extra?.artistId,
-          artwork: art,
-          artworkUrl: art,
-          source: 'discover',
-        } as any);
-        console.log(`[Discover] requestPlay dispatched for song ${item.id}`);
-      } catch (err: any) {
-        console.error(`[Discover] could not load song ${item.id} for playback:`, err?.message || err);
-        navigation.navigate('Song', { songId: item.id });
-      }
-    },
-    [requestPlay, navigation]
-  );
-
-  const renderCard = (item: Result, idx: number, width: number) => {
-    const key = `${item.type}-${item.id}-${idx}`;
+  const openItem = useCallback((item: any) => {
     switch (item.type) {
-      case 'artist':
-      case 'listener':
-        return <UserCard key={key} item={item} width={width} onOpen={openItem} />;
-      case 'playlist':
-        return <PlaylistCard key={key} item={item} width={width} onOpen={openItem} />;
-      case 'song':
-        return (
-          <SongCard key={key} item={item} width={width} accent={accent} onOpen={openItem} onPlay={playSong} />
-        );
-      case 'video':
-        return <VideoCard key={key} item={item} width={width} onOpen={openItem} />;
-      default:
-        return null;
+      case 'artist': openScreen('Artist', { artistId: item.id }); break;
+      case 'listener': openScreen('Listener', { userId: item.id }); break;
+      case 'song': openScreen('Song', { songId: item.id }); break;
+      case 'playlist': openScreen('Playlist', { playlistId: item.id }); break;
+      case 'video': openScreen('Video', { videoId: item.id }); break;
+      default: console.warn(`[Discover] no route for type "${item.type}"`);
     }
-  };
+  }, []);
+  const playSong = useCallback(async (item: any) => {
+    try {
+      const res = await axiosInstance.get(`/v1/media/song/${item.id}`);
+      const s = res.data || {};
+      const full = buildUrl(s.fileUrl);
+      if (!full) throw new Error('no file');
+      const art = buildUrl(s.artworkUrl) || buildUrl(item.artworkUrl);
+      requestPlay({ type: 'song', id: item.id, songId: item.id, url: full, fileUrl: full, title: s.title || item.name, artist: s.artist || item.subtitle, artistId: s.artistId || item.extra?.artistId, artwork: art, artworkUrl: art, source: 'discover' } as any);
+    } catch (err) {
+      console.error(`[Discover] could not play song ${item.id}:`, err);
+      feedback.error(`${item.name} has nothing to play right now.`);
+    }
+  }, [requestPlay, feedback]);
+  const playRanked = useCallback(async (entry: any) => {
+    const ok = await playEntry(entry, requestPlay as any, 'discover');
+    if (!ok) feedback.error(`${entry.name} has nothing to play right now.`);
+  }, [requestPlay, feedback]);
+  const fromResults = (fn: (i: any) => void) => (item: any) => { rememberItem(item); fn(item); };
 
-  const hasAllResults = useMemo(
-    () => RAIL_TYPES.some((t) => buckets[t]?.length > 0),
-    [buckets]
+  const cancelSearch = () => { setInputValue(''); setQuery(''); setSearchOpen(false); inputRef.current?.blur(); Keyboard.dismiss(); };
+  const runRecent = (entry: any) => { setInputValue(entry.text); setQuery(entry.text); setSearchOpen(true); remember(entry); };
+  const submit = () => {
+    const v = inputValue.trim();
+    if (!v) return;
+    setQuery(v);
+    remember({ kind: 'search', text: v, sub: 'Search', art: null });
+  };
+  const scopeChoices = scope && !scopeById(scope.id) ? [...SCOPE_OPTIONS, scope] : SCOPE_OPTIONS;
+  const searchAllHarlem = scopeId !== DEFAULT_SCOPE.id;
+  const onRefresh = async () => { setRefreshing(true); setReloadKey((k) => k + 1); setTimeout(() => setRefreshing(false), 800); };
+
+  const card = 140;
+  const gridCard = (width - 32 - 12) / 2;
+  const tileW = (width - 32 - 12) / 2;
+
+  const shelf = (key: string, title: React.ReactNode, onSeeAll: (() => void) | null, children: React.ReactNode) => (
+    <View key={key} style={{ marginTop: 26 }}>
+      <View style={styles.shelfHead}>
+        <Text style={styles.h2}>{title}</Text>
+        {onSeeAll && <Pressable onPress={onSeeAll} hitSlop={8}><Text style={styles.seeAll}>See all</Text></Pressable>}
+      </View>
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ paddingHorizontal: 16, gap: 12 }}>{children}</ScrollView>
+    </View>
   );
-  const showEmpty =
-    !loading && !error && (activeType === 'all' ? !hasAllResults : gridItems.length === 0);
 
   return (
     <View style={styles.root}>
-      <ScrollView
-        contentContainerStyle={styles.scroll}
-        keyboardShouldPersistTaps="handled"
-        showsVerticalScrollIndicator={false}
-      >
-        {/* hero */}
-        <View style={styles.eyebrowRow}>
-          <View style={[styles.dot, { backgroundColor: accent }]} />
-          <Text style={styles.eyebrow}>
-            {query ? `RESULTS · "${query}"` : 'EXPLORING · LIVE NOW'}
-          </Text>
-        </View>
-        <Text style={styles.h1}>
-          Discover <Text style={[styles.h1Em, { color: accent }]}>{query || scope.name}</Text>
-        </Text>
-        <Text style={styles.sub}>
-          {query
-            ? `What matches "${query}" in ${scope.name}.`
-            : 'The people, playlists, songs and videos rising in your neighborhood right now.'}
-        </Text>
+      <ScrollView ref={scrollRef as any} keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingTop: insets.top + 12, paddingBottom: lift + 120 }} refreshControl={!searching ? <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor="#fff" /> : undefined}>
+        {!searching && (
+          <View style={styles.head}>
+            <Text style={styles.title}>Discover</Text>
+            <Pressable onPress={() => setPlaceMenu(true)} accessibilityRole="button" accessibilityLabel={`Neighborhood: ${scopeName}. Change`}>
+              <Text style={styles.place}>in {scopeName} ▾</Text>
+            </Pressable>
+          </View>
+        )}
 
-        {/* type tabs */}
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          contentContainerStyle={styles.tabs}
-        >
-          {TYPES.map((t) => {
-            const on = activeType === t.key;
-            return (
-              <TouchableOpacity
-                key={t.key}
-                onPress={() => setActiveType(t.key)}
-                style={[styles.tab, on && { backgroundColor: accent }]}
-                accessibilityRole="tab"
-                accessibilityState={{ selected: on }}
-              >
-                <Text style={[styles.tabText, on && { color: TEXT }]}>{t.label}</Text>
-              </TouchableOpacity>
-            );
-          })}
-        </ScrollView>
-
-        {/* scope + search */}
-        <View style={styles.controlsRow}>
-          <TouchableOpacity
-            style={styles.scopeBtn}
-            onPress={() => setScopeOpen(true)}
-            accessibilityRole="button"
-            accessibilityLabel={`Jurisdiction: ${scope.name}`}
-          >
-            <Text style={[styles.scopePin, { color: accent }]}>◎</Text>
-            <Text style={styles.scopeText} numberOfLines={1}>
-              {scope.name}
-            </Text>
-            <Text style={styles.chev}>▾</Text>
-          </TouchableOpacity>
+        <View style={styles.searchbar}>
+          <View style={[styles.search, searching && { borderColor: rgba(t.primary, 0.8) }]}>
+            <SearchGlyph />
+            <TextInput
+              ref={inputRef}
+              value={inputValue}
+              onChangeText={setInputValue}
+              onFocus={() => setSearchOpen(true)}
+              onSubmitEditing={submit}
+              placeholder={`Search ${scopeName}`}
+              placeholderTextColor="rgba(255,255,255,0.45)"
+              style={styles.searchInput}
+              returnKeyType="search"
+              autoCorrect={false}
+              autoCapitalize="none"
+              accessibilityLabel={`Search ${scopeName}`}
+            />
+            {!!inputValue && <Pressable onPress={() => { setInputValue(''); setQuery(''); }} hitSlop={8} accessibilityLabel="Clear search"><CloseGlyph /></Pressable>}
+          </View>
+          {searching && <Pressable onPress={cancelSearch} style={styles.cancel}><Text style={styles.cancelText}>Cancel</Text></Pressable>}
         </View>
 
-        <View style={styles.searchWrap}>
-          <Text style={styles.searchIcon}>⌕</Text>
-          <TextInput
-            style={styles.searchInput}
-            value={inputValue}
-            onChangeText={setInputValue}
-            placeholder="Search people, playlists, songs, videos…"
-            placeholderTextColor={TEXT_4}
-            autoCorrect={false}
-            autoCapitalize="none"
-            returnKeyType="search"
-            accessibilityLabel="Search Discover"
-          />
-        </View>
+        {/* ═════ BROWSE ═════ */}
+        {!searching && (
+          <>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chips}>
+              {CHIPS.map((c) => (
+                <Pressable key={c.key} onPress={() => setChip(c.key)} style={[styles.chip, chip === c.key && { backgroundColor: '#fff', borderColor: '#fff' }]} accessibilityState={{ selected: chip === c.key }}>
+                  <Text style={[styles.chipText, chip === c.key && { color: '#07090f' }]}>{c.label}</Text>
+                </Pressable>
+              ))}
+            </ScrollView>
 
-        {/* results */}
-        {activeType === 'all'
-          ? RAIL_TYPES.map((type) =>
-              buckets[type]?.length > 0 ? (
-                <View style={styles.section} key={type}>
-                  <View style={styles.secHead}>
-                    <Text style={styles.secTitle}>
-                      {RAIL_TITLES[type].toUpperCase()} IN{' '}
-                      <Text style={[styles.secTitleEm, { color: accent }]}>{scope.name}</Text>
-                    </Text>
-                    <TouchableOpacity onPress={() => setActiveType(type)}>
-                      <Text style={styles.seeAll}>See all ›</Text>
-                    </TouchableOpacity>
+            {chip === 'all' && (
+              <View>
+                {sounds.length > 0 && (
+                  <View style={{ marginTop: 18, paddingHorizontal: 16 }}>
+                    <Text style={[styles.h2, { marginBottom: 12 }]}>Browse by sound</Text>
+                    <View style={styles.tiles}>
+                      {sounds.map((sg: any, i) => (
+                        <Pressable key={sg.subgenreId} onPress={() => openScreen('BrowseTag', { kind: 'subgenre', slug: sg.slug, jid: scopeId })} style={[styles.tile, { width: tileW }]} accessibilityLabel={`${sg.name}, ${plural(sg.songs, 'song', 'songs')}`}>
+                          <LinearGradient colors={TILE_PAINTS[i % TILE_PAINTS.length] as any} start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }} style={StyleSheet.absoluteFill} />
+                          <LinearGradient colors={COVER_PAINTS[i % COVER_PAINTS.length] as any} style={[styles.fan, { right: -6, transform: [{ rotate: '18deg' }] }]} />
+                          <LinearGradient colors={COVER_PAINTS[(i + 3) % COVER_PAINTS.length] as any} style={[styles.fan, { right: 14, transform: [{ rotate: '6deg' }] }]} />
+                          <Text style={styles.tileName} numberOfLines={2}>{sg.name}</Text>
+                          <Text style={styles.tileCount}>{plural(sg.songs, 'song', 'songs')}</Text>
+                        </Pressable>
+                      ))}
+                    </View>
                   </View>
-                  <ScrollView
-                    horizontal
-                    showsHorizontalScrollIndicator={false}
-                    contentContainerStyle={styles.rail}
-                  >
-                    {buckets[type].map((item, i) => renderCard(item, i, railW[type]))}
-                  </ScrollView>
-                </View>
-              ) : null
-            )
-          : gridItems.length > 0 && (
-              <View style={styles.section}>
-                <View style={styles.secHead}>
-                  <Text style={styles.secTitle}>
-                    {RAIL_TITLES[activeType].toUpperCase()} IN{' '}
-                    <Text style={[styles.secTitleEm, { color: accent }]}>{scope.name}</Text>
-                  </Text>
-                </View>
-                <View style={styles.grid}>
-                  {gridItems.map((item, i) => renderCard(item, i, gridW))}
-                </View>
-                {gridHasMore && (
-                  <TouchableOpacity
-                    style={styles.showMoreBtn}
-                    onPress={showMore}
-                    disabled={loadingMore}
-                    accessibilityRole="button"
-                  >
-                    <Text style={styles.showMoreText}>
-                      {loadingMore ? 'Loading…' : 'Show more'}
-                    </Text>
-                  </TouchableOpacity>
+                )}
+
+                {shelves.loading ? (
+                  <View style={{ padding: 16, gap: 20 }} accessibilityLabel="Loading Discover">
+                    {[0, 1].map((r) => (
+                      <View key={r} style={{ gap: 10 }}>
+                        <View style={[styles.sk, { width: 160, height: 18 }]} />
+                        <View style={{ flexDirection: 'row', gap: 12 }}>{[0, 1, 2].map((i) => <View key={i} style={[styles.sk, { width: card, height: card }]} />)}</View>
+                      </View>
+                    ))}
+                  </View>
+                ) : (
+                  <>
+                    {shelves.rising.length > 0 && shelf('rising', shelves.risingRanked ? 'Rising this week' : <>Songs from <Text style={styles.em}>{scopeName}</Text></>,
+                      () => (shelves.risingRanked ? openScreen('Charts', { type: 'song', place: placeSlug(scopeName) }) : setChip('song')),
+                      shelves.rising.map((s: any, i: number) => (
+                        <View key={s.id} style={{ width: card }}>
+                          <Pressable onPress={() => openItem({ ...s, type: 'song' })} accessibilityLabel={`Open ${s.name}`}>
+                            <Art src={shelves.risingRanked ? s.artwork : buildUrl(s.artworkUrl)} label={s.name} size={card} fallback={i} />
+                          </Pressable>
+                          <Pressable onPress={() => (shelves.risingRanked ? playRanked(s) : playSong(s))} style={styles.play} accessibilityLabel={`Play ${s.name}`}><PlayGlyph /></Pressable>
+                          <Text style={styles.cardTitle} numberOfLines={1}>{s.name}</Text>
+                          <Text style={styles.cardSub} numberOfLines={1}>
+                            {shelves.risingRanked ? s.artistName : s.subtitle}
+                            {shelves.risingRanked && s.movement > 0 ? <Text style={{ color: '#3ddc84' }}> · ▲ {s.movement}</Text> : null}
+                            {shelves.risingRanked && s.isNew ? <Text style={{ color: '#f5c451' }}> · New</Text> : null}
+                          </Text>
+                        </View>
+                      )))}
+
+                    {shelves.playlists.length > 0 && shelf('playlists', <>Playlists from <Text style={styles.em}>{scopeName}</Text></>, () => setChip('playlist'),
+                      shelves.playlists.map((p: any, i: number) => (
+                        <Pressable key={p.id} onPress={() => openItem(p)} style={{ width: card }}>
+                          <PlaylistCover item={p} index={i} size={card} />
+                          <Text style={styles.cardTitle} numberOfLines={1}>{p.name}</Text>
+                          <Text style={styles.cardSub} numberOfLines={1}>{[p.subtitle, p.extra.songCount != null ? plural(p.extra.songCount, 'song', 'songs') : null].filter(Boolean).join(' · ')}</Text>
+                        </Pressable>
+                      )))}
+
+                    {shelves.artists.length > 0 && shelf('artists', shelves.artistsRanked ? 'Artists to know' : <>People in <Text style={styles.em}>{scopeName}</Text></>, () => setChip('user'),
+                      shelves.artists.map((a: any, i: number) => (
+                        <Pressable key={a.id} onPress={() => (shelves.artistsRanked ? openScreen('Artist', { artistId: a.id }) : openItem(a))} style={{ width: 120, alignItems: 'center' }}>
+                          <Art src={shelves.artistsRanked ? a.artwork : buildUrl(a.artworkUrl)} label={a.name} size={110} round fallback={i + 1} />
+                          <Text style={[styles.cardTitle, { textAlign: 'center' }]} numberOfLines={1}>{a.name}</Text>
+                          <Text style={[styles.cardSub, { textAlign: 'center' }]} numberOfLines={1}>{shelves.artistsRanked ? (a.rank === 1 ? '#1 this week' : `${fmtCount(a.points)} pts`) : personLine(a)}</Text>
+                        </Pressable>
+                      )))}
+
+                    {!sounds.length && !shelves.rising.length && !shelves.playlists.length && !shelves.artists.length && (
+                      <View style={styles.empty}>
+                        <Text style={styles.emptyTitle}>Nothing in {scopeName} yet</Text>
+                        <Text style={styles.emptyText}>As people here post songs and make playlists, they show up on this page.</Text>
+                      </View>
+                    )}
+                  </>
                 )}
               </View>
             )}
 
-        {loading && (
-          <View style={styles.loading}>
-            <ActivityIndicator size="large" color={accent} />
+            {chip !== 'all' && (
+              <View style={{ paddingHorizontal: 16, marginTop: 16 }}>
+                {grid.loading ? (
+                  <View style={styles.grid}>{Array.from({ length: 6 }).map((_, i) => <View key={i} style={[styles.sk, { width: gridCard, height: gridCard }]} />)}</View>
+                ) : grid.error ? (
+                  <View style={styles.empty}>
+                    <Text style={styles.emptyTitle}>{grid.error}</Text>
+                    <Pressable onPress={() => setGridRetry((n) => n + 1)} style={styles.btn}><Text style={styles.btnText}>Try again</Text></Pressable>
+                  </View>
+                ) : grid.items.length === 0 ? (
+                  chip === 'playlist' ? (
+                    <View style={styles.empty}>
+                      <Text style={styles.emptyTitle}>No public playlists from {scopeName} yet</Text>
+                      <Text style={styles.emptyText}>Make one of yours public and it shows here for everyone nearby.</Text>
+                      <Pressable onPress={() => openScreen('Playlists')} style={[styles.btn, { backgroundColor: t.primary }]}><Text style={styles.btnText}>Make a playlist</Text></Pressable>
+                    </View>
+                  ) : (
+                    <View style={styles.empty}><Text style={styles.emptyTitle}>{chip === 'user' ? `No one in ${scopeName} yet` : `No songs from ${scopeName} yet`}</Text></View>
+                  )
+                ) : (
+                  <>
+                    <View style={styles.grid}>
+                      {grid.items.map((item, i) => (
+                        chip === 'playlist' ? (
+                          <Pressable key={`${item.id}-${i}`} onPress={() => openItem(item)} style={{ width: gridCard }}>
+                            <PlaylistCover item={item} index={i} size={gridCard} />
+                            <Text style={styles.cardTitle} numberOfLines={1}>{item.name}</Text>
+                            <Text style={styles.cardSub} numberOfLines={1}>{[item.subtitle, item.extra.songCount != null ? plural(item.extra.songCount, 'song', 'songs') : null].filter(Boolean).join(' · ')}</Text>
+                          </Pressable>
+                        ) : chip === 'user' ? (
+                          <Pressable key={`${item.id}-${i}`} onPress={() => openItem(item)} style={{ width: gridCard, alignItems: 'center' }}>
+                            <Art src={buildUrl(item.artworkUrl)} label={item.name} size={gridCard - 20} round fallback={i} />
+                            <Text style={[styles.cardTitle, { textAlign: 'center' }]} numberOfLines={1}>{item.name}</Text>
+                            <Text style={[styles.cardSub, { textAlign: 'center' }]} numberOfLines={1}>{personLine(item)}</Text>
+                          </Pressable>
+                        ) : (
+                          <View key={`${item.id}-${i}`} style={{ width: gridCard }}>
+                            <Pressable onPress={() => openItem(item)} accessibilityLabel={`Open ${item.name}`}><Art src={buildUrl(item.artworkUrl)} label={item.name} size={gridCard} fallback={i} /></Pressable>
+                            {item.type === 'song' && <Pressable onPress={() => playSong(item)} style={[styles.play, { top: gridCard - 46 }]} accessibilityLabel={`Play ${item.name}`}><PlayGlyph /></Pressable>}
+                            <Text style={styles.cardTitle} numberOfLines={1}>{item.name}</Text>
+                            <Text style={styles.cardSub} numberOfLines={1}>{item.subtitle}</Text>
+                          </View>
+                        )
+                      ))}
+                    </View>
+                    {grid.more && (
+                      <Pressable onPress={loadMoreGrid} disabled={gridLoadingMore} style={[styles.btn, { marginTop: 16 }]}><Text style={styles.btnText}>{gridLoadingMore ? 'Loading…' : 'Show more'}</Text></Pressable>
+                    )}
+                  </>
+                )}
+              </View>
+            )}
+            <View style={{ marginTop: 24, paddingHorizontal: 16 }}><AdSlot placement="discover" /></View>
+          </>
+        )}
+
+        {/* ═════ SEARCH ═════ */}
+        {searching && !query && (
+          <View style={{ paddingHorizontal: 16, marginTop: 14 }}>
+            {recents.length > 0 ? (
+              <>
+                <View style={[styles.shelfHead, { paddingHorizontal: 0 }]}>
+                  <Text style={styles.h2}>Recent searches</Text>
+                  <Pressable onPress={clearRecents} hitSlop={8}><Text style={styles.seeAll}>Clear</Text></Pressable>
+                </View>
+                {recents.map((r, i) => (
+                  <View key={`${r.kind}-${r.text}-${i}`} style={styles.recentRow}>
+                    <Pressable onPress={() => runRecent(r)} style={styles.recentRun}>
+                      {r.kind === 'search'
+                        ? <View style={[styles.recentIcon]}><SearchGlyph size={18} /></View>
+                        : <Art src={buildUrl(r.art)} label={r.text} size={44} round={r.kind === 'artist' || r.kind === 'listener'} fallback={i} radius={6} />}
+                      <View style={{ flex: 1, minWidth: 0 }}>
+                        <Text style={styles.rowTitle} numberOfLines={1}>{r.text}</Text>
+                        <Text style={styles.rowSub} numberOfLines={1}>{r.sub}</Text>
+                      </View>
+                    </Pressable>
+                    <Pressable onPress={() => forget(r)} hitSlop={8} style={styles.recentX} accessibilityLabel={`Remove ${r.text}`}><CloseGlyph /></Pressable>
+                  </View>
+                ))}
+              </>
+            ) : <Text style={styles.emptyText}>Search songs, artists, listeners, playlists and lyrics in {scopeName}.</Text>}
           </View>
         )}
 
-        {error && !loading && (
-          <View style={styles.empty}>
-            <Text style={styles.emptyTitle}>Something went wrong</Text>
-            <Text style={styles.emptyBody}>{error} Please try again in a moment.</Text>
+        {searching && !!query && (
+          <View style={{ paddingHorizontal: 16, marginTop: 14 }}>
+            {results.loading && !topResult && (
+              <View style={{ gap: 10 }}>
+                <View style={[styles.sk, { height: 96 }]} />
+                <View style={[styles.sk, { height: 56 }]} />
+                <View style={[styles.sk, { height: 56 }]} />
+              </View>
+            )}
+            {!!results.error && <View style={styles.empty}><Text style={styles.emptyTitle}>{results.error}</Text></View>}
+            {topResult && (
+              <>
+                <Text style={[styles.h2, { marginBottom: 10 }]}>Top result</Text>
+                <View style={styles.top}>
+                  <Pressable onPress={() => fromResults(openItem)(topResult)} style={styles.topOpen}>
+                    {topResult.type === 'playlist' ? <PlaylistCover item={topResult} index={0} size={84} />
+                      : <Art src={buildUrl(topResult.artworkUrl)} label={topResult.name} size={84} round={topResult.type === 'artist' || topResult.type === 'listener'} />}
+                    <View style={{ flex: 1, minWidth: 0 }}>
+                      <Text style={styles.topName} numberOfLines={2}>{topResult.name}</Text>
+                      <Text style={styles.rowSub} numberOfLines={1}>
+                        {topResult.type === 'song' ? `Song · ${topResult.subtitle || ''}` : topResult.type === 'playlist' ? `Playlist${topResult.subtitle ? ` · ${topResult.subtitle}` : ''}` : personLine(topResult)}
+                      </Text>
+                    </View>
+                  </Pressable>
+                  {topResult.type === 'song' && (
+                    <Pressable onPress={() => fromResults(playSong)(topResult)} style={[styles.topPlay, { backgroundColor: t.primary }]} accessibilityLabel={`Play ${topResult.name}`}><PlayGlyph size={18} color="#fff" /></Pressable>
+                  )}
+                </View>
+              </>
+            )}
+            {songRows.length > 0 && (
+              <>
+                <Text style={[styles.h2, styles.gap]}>Songs</Text>
+                {songRows.map((s, i) => (
+                  <Pressable key={s.id} onPress={() => fromResults(playSong)(s)} style={styles.row} accessibilityLabel={`Play ${s.name} by ${s.subtitle || 'unknown artist'}`}>
+                    <Art src={buildUrl(s.artworkUrl)} label={s.name} size={48} fallback={i + 4} radius={6} />
+                    <View style={{ flex: 1, minWidth: 0 }}>
+                      <Text style={styles.rowTitle} numberOfLines={1}>{s.name}</Text>
+                      <Text style={styles.rowSub} numberOfLines={1}>{s.subtitle}</Text>
+                    </View>
+                    {s.score > 0 && <Text style={styles.rowMeta}>{plural(s.score, 'play', 'plays')}</Text>}
+                  </Pressable>
+                ))}
+              </>
+            )}
+            {peopleRow.length > 0 && (
+              <>
+                <Text style={[styles.h2, styles.gap]}>People</Text>
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 14 }}>
+                  {peopleRow.map((p, i) => (
+                    <Pressable key={p.id} onPress={() => fromResults(openItem)(p)} style={{ width: 92, alignItems: 'center' }}>
+                      <Art src={buildUrl(p.artworkUrl)} label={p.name} size={84} round fallback={i + 2} />
+                      <Text style={[styles.cardTitle, { textAlign: 'center' }]} numberOfLines={1}>{p.name}</Text>
+                      <Text style={[styles.cardSub, { textAlign: 'center' }]}>{roleOf(p) === 'artist' ? 'Artist' : 'Listener'}</Text>
+                    </Pressable>
+                  ))}
+                </ScrollView>
+              </>
+            )}
+            {playlistRow.length > 0 && (
+              <>
+                <Text style={[styles.h2, styles.gap]}>Playlists</Text>
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 12 }}>
+                  {playlistRow.map((p, i) => (
+                    <Pressable key={p.id} onPress={() => fromResults(openItem)(p)} style={{ width: card }}>
+                      <PlaylistCover item={p} index={i} size={card} />
+                      <Text style={styles.cardTitle} numberOfLines={1}>{p.name}</Text>
+                      <Text style={styles.cardSub} numberOfLines={1}>{p.subtitle}</Text>
+                    </Pressable>
+                  ))}
+                </ScrollView>
+              </>
+            )}
+            <LyricMatchesSection query={query} jurisdictionId={scopeId} placeName={scopeName} onCount={setLyricCount} />
+            {nothingFound && (
+              <View style={styles.empty}>
+                <Text style={styles.emptyTitle}>Nothing in {scopeName} for “{query}”</Text>
+                <Text style={styles.emptyText}>Check the spelling{searchAllHarlem ? ', or look across all of Harlem' : ''}.</Text>
+                {searchAllHarlem && <Pressable onPress={() => setScope(DEFAULT_SCOPE)} style={styles.btn}><Text style={styles.btnText}>Search all of Harlem</Text></Pressable>}
+              </View>
+            )}
           </View>
         )}
-
-        {showEmpty && (
-          <View style={styles.empty}>
-            <Text style={styles.emptyTitle}>
-              {query ? `Nothing here yet for "${query}"` : `Nothing in ${scope.name} yet`}
-            </Text>
-            <Text style={styles.emptyBody}>
-              {query
-                ? `Try another name, or clear the search to browse everyone in ${scope.name}.`
-                : 'Try another neighborhood from the picker above.'}
-            </Text>
-          </View>
-        )}
-
-        {/* Ad space (none for Unis Plus) */}
-        <View style={{ marginTop: 18 }}><AdSlot placement="discover" /></View>
       </ScrollView>
 
-      {/* scope picker */}
-      <Modal
-        visible={scopeOpen}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setScopeOpen(false)}
-      >
-        <Pressable style={styles.modalBackdrop} onPress={() => setScopeOpen(false)}>
-          <Pressable style={styles.modalSheet} onPress={(e) => e.stopPropagation()}>
-            <Text style={styles.modalTitle}>Jurisdiction</Text>
-            {SCOPE_OPTIONS.map((o) => {
-              const on = scope.id === o.id;
-              return (
-                <TouchableOpacity
-                  key={o.id}
-                  style={[styles.scopeItem, on && { backgroundColor: hexToRgba(accent, 0.18) }]}
-                  onPress={() => {
-                    console.log(`[Discover] scope changed → ${o.name}`);
-                    setScope(o);
-                    setScopeOpen(false);
-                  }}
-                  accessibilityRole="button"
-                  accessibilityState={{ selected: on }}
-                >
-                  <Text style={[styles.scopeItemName, on && { color: TEXT }]}>{o.name}</Text>
-                  <Text style={styles.scopeItemLvl}>{o.level.toUpperCase()}</Text>
-                </TouchableOpacity>
-              );
-            })}
-          </Pressable>
+      <Modal visible={placeMenu} transparent animationType="fade" onRequestClose={() => setPlaceMenu(false)}>
+        <Pressable style={styles.menuOverlay} onPress={() => setPlaceMenu(false)}>
+          <View style={[styles.menu, { marginTop: insets.top + 60 }]}>
+            {scopeChoices.map((o) => (
+              <Pressable key={o.id} onPress={() => { setScope(o); setPlaceMenu(false); }} style={[styles.menuItem, o.id === scopeId && { backgroundColor: rgba(t.primary, 0.3) }]} accessibilityState={{ selected: o.id === scopeId }}>
+                <Text style={styles.menuText}>{o.name}</Text>
+              </Pressable>
+            ))}
+          </View>
         </Pressable>
       </Modal>
     </View>
   );
-};
+}
 
 const styles = StyleSheet.create({
-  root: { flex: 1, backgroundColor: BG },
-  scroll: { padding: 16, paddingBottom: 140 },
-
-  eyebrowRow: { flexDirection: 'row', alignItems: 'center', marginBottom: 10 },
-  dot: { width: 6, height: 6, borderRadius: 3, marginRight: 8 },
-  eyebrow: { fontSize: 11, letterSpacing: 1.6, color: TEXT_3, fontWeight: '600' },
-
-  h1: { fontSize: 32, lineHeight: 36, fontWeight: '800', color: TEXT, marginBottom: 6 },
-  h1Em: { fontStyle: 'italic', fontWeight: '400' },
-  sub: { color: TEXT_3, fontSize: 14, marginBottom: 18 },
-
-  tabs: { flexDirection: 'row', gap: 6, paddingVertical: 4, marginBottom: 12 },
-  tab: {
-    paddingHorizontal: 16,
-    paddingVertical: 9,
-    borderRadius: 999,
-    backgroundColor: SURFACE,
-    borderWidth: 1,
-    borderColor: BORDER,
-  },
-  tabText: { fontSize: 13.5, fontWeight: '600', color: TEXT_3 },
-
-  controlsRow: { flexDirection: 'row', marginBottom: 10 },
-  scopeBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    backgroundColor: SURFACE_2,
-    borderWidth: 1,
-    borderColor: BORDER_HI,
-    borderRadius: 999,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-  },
-  scopePin: { fontSize: 14 },
-  scopeText: { color: TEXT, fontSize: 13, fontWeight: '600' },
-  chev: { color: TEXT_3, fontSize: 11 },
-
-  searchWrap: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 9,
-    backgroundColor: SURFACE_2,
-    borderWidth: 1,
-    borderColor: BORDER_HI,
-    borderRadius: 999,
-    paddingHorizontal: 14,
-    height: 44,
-    marginBottom: 20,
-  },
-  searchIcon: { color: TEXT_3, fontSize: 16 },
-  searchInput: { flex: 1, color: TEXT, fontSize: 13.5, padding: 0 },
-
-  section: { marginTop: 22 },
-  secHead: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    marginBottom: 12,
-  },
-  secTitle: { fontSize: 11, letterSpacing: 1.4, color: TEXT_2, fontWeight: '700', flex: 1 },
-  secTitleEm: { fontSize: 14, fontStyle: 'italic', fontWeight: '400', letterSpacing: 0 },
-  seeAll: { fontSize: 12.5, fontWeight: '600', color: TEXT_3 },
-
-  rail: { gap: 16, paddingRight: 16 },
-  grid: { flexDirection: 'row', flexWrap: 'wrap', gap: 16 },
-
-  userCard: { alignItems: 'center' },
-  avatarRing: {
-    width: AVATAR,
-    height: AVATAR,
-    borderRadius: AVATAR / 2,
-    padding: 3,
-    marginBottom: 10,
-  },
-  avatarImg: { width: '100%', height: '100%', borderRadius: AVATAR / 2 },
-  avatarFallback: { backgroundColor: SURFACE_2, alignItems: 'center', justifyContent: 'center' },
-  avatarInitial: { color: TEXT, fontSize: 26, fontWeight: '800' },
-  userRole: { fontSize: 9, letterSpacing: 1.2, fontWeight: '700', color: TEXT_4, marginBottom: 2 },
-  userName: { fontSize: 14, fontWeight: '700', color: TEXT },
-  userPoints: { fontSize: 12, fontWeight: '600', color: TEXT_2, marginTop: 4 },
-
-  plCard: { borderRadius: 14, overflow: 'hidden', borderWidth: 1, borderColor: BORDER },
-  plScrim: { ...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(0,0,0,0.35)' },
-  plMeta: { position: 'absolute', left: 12, right: 12, bottom: 10 },
-  plTitle: { fontSize: 15, fontWeight: '700', color: TEXT },
-  plCount: { fontSize: 11.5, color: TEXT_2, marginTop: 2 },
-
-  songArt: { borderRadius: 14, overflow: 'hidden', borderWidth: 1, borderColor: BORDER },
-  durPill: {
-    position: 'absolute',
-    left: 8,
-    bottom: 8,
-    backgroundColor: 'rgba(0,0,0,0.55)',
-    paddingHorizontal: 7,
-    paddingVertical: 2,
-    borderRadius: 6,
-  },
-  durText: { color: TEXT, fontSize: 11, fontWeight: '600' },
-  playFab: {
-    position: 'absolute',
-    right: 8,
-    // sits just inside the bottom edge of the square artwork
-    top: undefined,
-    bottom: 62,
-    width: 38,
-    height: 38,
-    borderRadius: 19,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  playGlyph: { color: TEXT, fontSize: 13, marginLeft: 2 },
-  songTitle: { fontSize: 13.5, fontWeight: '700', color: TEXT, marginTop: 9 },
-  songRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 2 },
-  songArtist: { fontSize: 12, color: TEXT_3, flex: 1 },
-  playsPill: { paddingHorizontal: 8, paddingVertical: 3, borderRadius: 999 },
-  playsText: { fontSize: 11, fontWeight: '600' },
-
-  vidFrame: { borderRadius: 14, overflow: 'hidden', borderWidth: 1, borderColor: BORDER },
-  vidPlayWrap: { ...StyleSheet.absoluteFillObject, alignItems: 'center', justifyContent: 'center' },
-  vidPlayCircle: {
-    width: 46,
-    height: 46,
-    borderRadius: 23,
-    backgroundColor: 'rgba(13,16,24,0.55)',
-    borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.25)',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-
-  showMoreBtn: {
-    alignSelf: 'center',
-    marginTop: 22,
-    paddingHorizontal: 26,
-    paddingVertical: 11,
-    borderRadius: 999,
-    backgroundColor: SURFACE_2,
-    borderWidth: 1,
-    borderColor: BORDER_HI,
-  },
-  showMoreText: { color: TEXT, fontSize: 13.5, fontWeight: '600' },
-
-  loading: { paddingVertical: 50, alignItems: 'center' },
-  empty: { paddingVertical: 60, paddingHorizontal: 20, alignItems: 'center' },
-  emptyTitle: { color: TEXT, fontSize: 18, fontWeight: '700', marginBottom: 6, textAlign: 'center' },
-  emptyBody: { color: TEXT_3, fontSize: 13.5, textAlign: 'center' },
-
-  modalBackdrop: {
-    flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.6)',
-    justifyContent: 'flex-end',
-  },
-  modalSheet: {
-    backgroundColor: SURFACE,
-    borderTopLeftRadius: 20,
-    borderTopRightRadius: 20,
-    padding: 16,
-    paddingBottom: 34,
-    borderTopWidth: 1,
-    borderColor: BORDER_HI,
-  },
-  modalTitle: {
-    color: TEXT_3,
-    fontSize: 11,
-    letterSpacing: 1.6,
-    fontWeight: '700',
-    marginBottom: 12,
-  },
-  scopeItem: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingVertical: 14,
-    paddingHorizontal: 12,
-    borderRadius: 10,
-  },
-  scopeItemName: { color: TEXT_2, fontSize: 15, fontWeight: '600' },
-  scopeItemLvl: { color: TEXT_4, fontSize: 10, letterSpacing: 1 },
+  root: { flex: 1, backgroundColor: '#07090f' },
+  center: { alignItems: 'center', justifyContent: 'center' },
+  initial: { color: '#fff', fontWeight: '800' },
+  em: { fontFamily: SERIF, fontStyle: 'italic', fontWeight: '400' },
+  head: { paddingHorizontal: 16 },
+  title: { color: '#fff', fontSize: 34, fontWeight: '800', letterSpacing: -0.8 },
+  place: { color: 'rgba(255,255,255,0.85)', fontSize: 19, fontFamily: SERIF, fontStyle: 'italic', textDecorationLine: 'underline' },
+  searchbar: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 16, marginTop: 14 },
+  search: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 10, height: 46, paddingHorizontal: 14, borderRadius: 23, backgroundColor: 'rgba(255,255,255,0.08)', borderWidth: 1, borderColor: 'transparent' },
+  searchInput: { flex: 1, color: '#fff', fontSize: 15.5 },
+  cancel: { paddingVertical: 8 },
+  cancelText: { color: '#fff', fontSize: 15, fontWeight: '700' },
+  chips: { gap: 8, paddingHorizontal: 16, marginTop: 14 },
+  chip: { paddingHorizontal: 16, height: 34, borderRadius: 17, justifyContent: 'center', borderWidth: 1, borderColor: 'rgba(255,255,255,0.16)' },
+  chipText: { color: '#fff', fontSize: 13.5, fontWeight: '700' },
+  h2: { color: '#fff', fontSize: 20, fontWeight: '800' },
+  gap: { marginTop: 22, marginBottom: 10 },
+  tiles: { flexDirection: 'row', flexWrap: 'wrap', gap: 12 },
+  tile: { height: 100, borderRadius: 14, overflow: 'hidden', padding: 12, justifyContent: 'flex-end' },
+  fan: { position: 'absolute', top: 14, width: 54, height: 54, borderRadius: 6 },
+  tileName: { color: '#fff', fontSize: 16, fontWeight: '800', maxWidth: '70%' },
+  tileCount: { color: 'rgba(255,255,255,0.8)', fontSize: 12, marginTop: 2 },
+  shelfHead: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 16, marginBottom: 12 },
+  seeAll: { color: 'rgba(255,255,255,0.75)', fontSize: 13.5, fontWeight: '700' },
+  cardTitle: { color: '#fff', fontSize: 14, fontWeight: '800', marginTop: 8 },
+  cardSub: { color: 'rgba(255,255,255,0.6)', fontSize: 12, marginTop: 2 },
+  play: { position: 'absolute', top: 94, right: 8, width: 38, height: 38, borderRadius: 19, backgroundColor: '#fff', alignItems: 'center', justifyContent: 'center', paddingLeft: 2 },
+  grid: { flexDirection: 'row', flexWrap: 'wrap', gap: 12, rowGap: 18 },
+  sk: { borderRadius: 12, backgroundColor: 'rgba(255,255,255,0.07)' },
+  empty: { alignItems: 'center', gap: 10, paddingVertical: 30, paddingHorizontal: 16 },
+  emptyTitle: { color: '#fff', fontSize: 17, fontWeight: '800', textAlign: 'center' },
+  emptyText: { color: 'rgba(255,255,255,0.65)', fontSize: 14, lineHeight: 20, textAlign: 'center' },
+  btn: { height: 46, paddingHorizontal: 18, borderRadius: 23, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(255,255,255,0.1)' },
+  btnText: { color: '#fff', fontSize: 14.5, fontWeight: '800' },
+  recentRow: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  recentRun: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 12, paddingVertical: 8 },
+  recentIcon: { width: 44, height: 44, borderRadius: 22, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(255,255,255,0.08)' },
+  recentX: { width: 36, height: 36, alignItems: 'center', justifyContent: 'center' },
+  rowTitle: { color: '#fff', fontSize: 15, fontWeight: '700' },
+  rowSub: { color: 'rgba(255,255,255,0.6)', fontSize: 12.5, marginTop: 2 },
+  rowMeta: { color: 'rgba(255,255,255,0.55)', fontSize: 12 },
+  row: { flexDirection: 'row', alignItems: 'center', gap: 12, paddingVertical: 7 },
+  top: { flexDirection: 'row', alignItems: 'center', gap: 10, padding: 12, borderRadius: 18, backgroundColor: 'rgba(255,255,255,0.06)' },
+  topOpen: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 14 },
+  topName: { color: '#fff', fontSize: 22, fontWeight: '800' },
+  topPlay: { width: 50, height: 50, borderRadius: 25, alignItems: 'center', justifyContent: 'center', paddingLeft: 2 },
+  menuOverlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.45)', paddingHorizontal: 16 },
+  menu: { borderRadius: 16, backgroundColor: '#141826', padding: 6, borderWidth: 1, borderColor: 'rgba(255,255,255,0.1)' },
+  menuItem: { paddingHorizontal: 14, height: 50, borderRadius: 12, justifyContent: 'center' },
+  menuText: { color: '#fff', fontSize: 15.5, fontWeight: '700' },
 });
-
-export default DiscoverScreen;

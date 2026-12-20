@@ -1,139 +1,69 @@
-// src/screens/AwardScreen.tsx
-// ─────────────────────────────────────────────────────────────
-// A winner's share page — mobile port of web src/AwardPage.jsx (the link in
-// every winner email). Data: GET /v1/awards/{awardId}/card (public).
+// src/screens/AwardScreen.tsx — mobile port of web src/AwardPage.jsx (Dec 2026).
 //
-// The share card is the same 1080×1350 design web draws on a canvas
-// (utils/awardCard.js), drawn here with react-native-svg and exported as a
-// PNG (Svg.toDataURL) so it can go to the phone's share sheet:
-//   Share       — the PNG with the link (Instagram, Messages…)
-//   Save image  — the same PNG; the share sheet offers Save Image / Files
-//   Copy link
-// ─────────────────────────────────────────────────────────────
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ActivityIndicator, Image, Pressable, ScrollView, Share, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
+// A winner's share page (the link in every winner email).
+//
+// ★ Foil: the award is a card that catches the light (components/FoilCard).
+// Drag a finger across it and the shine follows. Its foil comes from the
+// race: Chrome (Day), Prism (Week), Gold (Month, Quarter, Half-Year), Cosmos
+// (Year). Reduce Motion paints one still shine. (Web also follows the phone's
+// tilt; that needs expo-sensors, which this app doesn't ship yet.)
+//
+// Three actions: Share (the share sheet with the card image), Save image
+// (the same sheet: Save Image / Files) and Copy link. The image is the foil
+// card on a night background, captured with react-native-view-shot, as a
+// Story (9:16, the default) or a Post (4:5).
+// Below them, the winning song (or the artist) with a way to play or visit.
+// Data: GET /v1/awards/{awardId}/card (public).
+import React, { useEffect, useRef, useState } from 'react';
+import { Image, Pressable, ScrollView, Share, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
 import { useNavigation, useRoute } from '@react-navigation/native';
-import Svg, { Defs, LinearGradient as SvgLinear, RadialGradient, Rect, Stop, Text as SvgText } from 'react-native-svg';
-import * as FileSystem from 'expo-file-system/legacy';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { LinearGradient } from 'expo-linear-gradient';
+import Svg, { Path } from 'react-native-svg';
+import { captureRef } from 'react-native-view-shot';
 import * as Sharing from 'expo-sharing';
 import * as Clipboard from 'expo-clipboard';
 import axiosInstance from '../services/axiosInstance';
 import { buildUrl } from '../utils/buildUrl';
 import { useFeedback } from '../context/FeedbackContext';
-import { useUnisTheme } from '../theme/unisTheme';
-import { WEB_ORIGIN } from '../config/links';
-import UnisLogo from '../../assets/unisLogoThree.svg';
+import { useUnisTheme, mix, rgba } from '../theme/unisTheme';
+import { tierForInterval } from '../utils/foil';
+import { openScreen } from '../navigation/navigationRef';
+import useReducedMotion from '../hooks/useReducedMotion';
+import { useBottomBarLift } from '../utils/bottomBar';
+import FoilCard from '../components/FoilCard';
+import UnisLoader from '../components/UnisLoader';
+import UnisWordmark from '../components/UnisWordmark';
+import { SERIF } from '../components/ui/kit';
 
-const CARD_W = 1080;
-const CARD_H = 1350;
-const PAD = 88;
-const INNER = CARD_W - PAD * 2;
+const slug = (s: any) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+const cardFileName = (card: any, format: string) => `unis-${slug(card.title)}-${slug(card.username)}-${format}`.replace(/-+/g, '-');
 
-/** A file name like unis-uptown-harlem-rap-artist-of-the-day-rapking.png */
-const cardFileName = (card: any) => {
-  const slug = (s: any) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
-  return `unis-${slug(card.title)}-${slug(card.username)}.png`.replace(/-+/g, '-');
-};
+const ArrowLeft = () => <Svg width={20} height={20} viewBox="0 0 24 24" fill="none" stroke="#fff" strokeWidth={2.2} strokeLinecap="round" strokeLinejoin="round"><Path d="M15 6l-6 6 6 6" /></Svg>;
+const ShareIcon = () => <Svg width={18} height={18} viewBox="0 0 24 24" fill="none" stroke="#fff" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round"><Path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8" /><Path d="M16 6l-4-4-4 4" /><Path d="M12 2v13" /></Svg>;
+const PlayIcon = () => <Svg width={15} height={15} viewBox="0 0 24 24"><Path d="M8 5.5v13l11-6.5z" fill="#fff" /></Svg>;
 
-/** Greedy word wrap using an average glyph width (no canvas to measure on). */
-const wrap = (text: string, size: number, ratio: number, maxWidth: number, maxLines: number) => {
-  const per = Math.max(1, Math.floor(maxWidth / (size * ratio)));
-  const words = String(text || '').split(/\s+/).filter(Boolean);
-  const lines: string[] = [];
-  let line = '';
-  for (const w of words) {
-    const next = line ? `${line} ${w}` : w;
-    if (next.length <= per || !line) line = next;
-    else { lines.push(line); line = w; }
-  }
-  if (line) lines.push(line);
-  if (lines.length <= maxLines) return lines;
-  const kept = lines.slice(0, maxLines);
-  kept[maxLines - 1] = `${kept[maxLines - 1].slice(0, Math.max(1, per - 1))}…`;
-  return kept;
-};
-
-const AwardCard = React.forwardRef<any, { card: any; width: number }>(({ card, width }, ref) => {
-  const host = WEB_ORIGIN.replace(/^https?:\/\//, '');
-  const kind = card.targetType === 'song' ? 'Song' : 'Artist';
-  const award = `${kind} of the ${card.unit || 'Day'}`.toUpperCase();
-  const where = [card.jurisdiction, card.genre].filter(Boolean).join(' · ');
-  const song = card.targetType === 'song' && card.songTitle;
-  const text = song ? `“${card.songTitle}”` : String(card.username || '');
-  const maxLines = song ? 3 : 2;
-  const top = 476;
-  const bottom = 968;
-  const room = bottom - top - (song ? 72 : 0);
-
-  // Biggest size that fits, like web's loop.
-  let size = song ? 150 : 190;
-  let lines: string[] = [];
-  for (; size >= 60; size -= 4) {
-    lines = wrap(text, size, 0.46, INNER, 99);
-    if (lines.length <= maxLines && size * 0.8 + (lines.length - 1) * size * 1.02 + size * 0.25 <= room) break;
-  }
-  lines = wrap(text, size, 0.46, INNER, maxLines);
-  const y0 = top + size * 0.8;
-  const byY = y0 + (lines.length - 1) * size * 1.02 + size * 0.25 + 56;
-  const decided = wrap(`Decided by ${card.jurisdiction || 'the neighborhood'}'s votes, plays and likes`, 34, 0.5, INNER, 2);
-
-  const bars = Array.from({ length: 36 }, (_, i) => 40 + ((Math.sin(i * 1.7) + 1) / 2) * 120 + ((i * 37) % 50));
-  const barW = CARD_W / 36;
-
-  return (
-    <Svg ref={ref} width={width} height={(width * CARD_H) / CARD_W} viewBox={`0 0 ${CARD_W} ${CARD_H}`}>
-      <Defs>
-        <SvgLinear id="bg" x1="0" y1="0" x2="0" y2="1">
-          <Stop offset="0" stopColor="#07080c" />
-          <Stop offset="1" stopColor="#0c1430" />
-        </SvgLinear>
-        <RadialGradient id="glow" cx={CARD_W * 0.78} cy={120} r={900} gradientUnits="userSpaceOnUse">
-          <Stop offset="0" stopColor="rgb(30,80,235)" stopOpacity={0.55} />
-          <Stop offset="1" stopColor="rgb(30,80,235)" stopOpacity={0} />
-        </RadialGradient>
-      </Defs>
-      <Rect x={0} y={0} width={CARD_W} height={CARD_H} fill="url(#bg)" />
-      <Rect x={0} y={0} width={CARD_W} height={CARD_H} fill="url(#glow)" />
-      {bars.map((h, i) => (
-        <Rect key={i} x={i * barW + 3} y={CARD_H - h} width={barW - 6} height={h} fill="rgb(30,80,235)" fillOpacity={0.28} />
-      ))}
-      <UnisLogo x={PAD} y={PAD} width={260} height={(260 * 224) / 950} viewBox="40 360 950 224" />
-      <SvgText x={CARD_W - PAD} y={PAD + 44} fill="#fff" fontSize={34} fontWeight="700" textAnchor="end">{host}</SvgText>
-      <SvgText x={PAD} y={360} fill="#8fa8ff" fontSize={34} fontWeight="700" letterSpacing={6}>{award}</SvgText>
-      <SvgText x={PAD} y={420} fill="rgba(255,255,255,0.78)" fontSize={40} fontWeight="600">{wrap(where, 40, 0.52, INNER, 1)[0] || ''}</SvgText>
-      {lines.map((l, i) => (
-        <SvgText key={i} x={PAD} y={y0 + i * size * 1.02} fill="#fff" fontSize={size} fontFamily="Georgia">{l}</SvgText>
-      ))}
-      {song ? (
-        <SvgText x={PAD} y={byY} fill="rgba(255,255,255,0.86)" fontSize={48} fontWeight="600">{wrap(`by ${card.username}`, 48, 0.52, INNER, 1)[0]}</SvgText>
-      ) : null}
-      <SvgText x={PAD} y={1036} fill="rgba(255,255,255,0.86)" fontSize={38} fontWeight="600">{card.periodLabel ? `For ${card.periodLabel}` : ''}</SvgText>
-      {decided.map((l, i) => (
-        <SvgText key={i} x={PAD} y={1084 + i * 44} fill="rgba(255,255,255,0.62)" fontSize={34}>{l}</SvgText>
-      ))}
-    </Svg>
-  );
-});
-
-const AwardScreen: React.FC = () => {
+export default function AwardScreen() {
   const route = useRoute<any>();
-  const navigation = useNavigation<any>();
+  const nav = useNavigation<any>();
   const t = useUnisTheme();
-  const feedback = useFeedback();
+  const insets = useSafeAreaInsets();
+  const lift = useBottomBarLift();
   const { width } = useWindowDimensions();
-  const awardId = route.params?.awardId;
-  const svgRef = useRef<any>(null);
+  const still = useReducedMotion();
+  const feedback = useFeedback();
+  const awardId: string = route.params?.awardId;
   const [card, setCard] = useState<any>(null);
   const [error, setError] = useState('');
+  const [format, setFormat] = useState<'story' | 'post'>('story');
   const [busy, setBusy] = useState(false);
+  const shotRef = useRef<View>(null);
 
   useEffect(() => {
-    if (!awardId) return undefined;
     let cancelled = false;
     setCard(null);
     setError('');
-    axiosInstance
-      .get(`/v1/awards/${encodeURIComponent(awardId)}/card`)
+    axiosInstance.get(`/v1/awards/${encodeURIComponent(awardId)}/card`)
       .then((res) => { if (!cancelled) setCard(res.data); })
       .catch((err) => {
         console.error('[Award] load failed:', err?.message);
@@ -142,133 +72,187 @@ const AwardScreen: React.FC = () => {
     return () => { cancelled = true; };
   }, [awardId]);
 
-  const shareText = useMemo(() => {
-    if (!card) return '';
-    return `${card.title}: ${card.targetType === 'song' ? `“${card.songTitle}” by ${card.username}` : card.username}`;
-  }, [card]);
+  const flash = (text: string) => feedback.success(text, { id: 'award-share' });
+  const goBack = () => (nav.canGoBack() ? nav.goBack() : openScreen('HomeMain'));
 
-  /** Renders the card to a PNG in the cache and returns its file URI. */
-  const exportPng = (): Promise<string | null> =>
-    new Promise((resolve) => {
-      if (!svgRef.current?.toDataURL) { resolve(null); return; }
-      svgRef.current.toDataURL(async (base64: string) => {
-        try {
-          const uri = `${FileSystem.cacheDirectory}${cardFileName(card)}`;
-          await FileSystem.writeAsStringAsync(uri, base64, { encoding: FileSystem.EncodingType.Base64 });
-          resolve(uri);
-        } catch (e) {
-          console.error('[Award] card export failed:', e);
-          resolve(null);
-        }
-      }, { width: CARD_W, height: CARD_H });
-    });
+  const capture = async () => {
+    const outW = 1080;
+    const outH = format === 'story' ? 1920 : 1350;
+    return captureRef(shotRef, { format: 'png', quality: 1, width: outW, height: outH, fileName: cardFileName(card, format) } as any);
+  };
 
-  const shareImage = async (title: string) => {
-    if (!card) return;
+  const share = async () => {
+    if (!card || busy) return;
     setBusy(true);
+    const text = `${card.title}: ${card.targetType === 'song' ? `“${card.songTitle}” by ${card.username}` : card.username}`;
     try {
-      const uri = await exportPng();
+      const uri = await capture().catch(() => null);
       if (uri && (await Sharing.isAvailableAsync())) {
-        await Sharing.shareAsync(uri, { mimeType: 'image/png', dialogTitle: title, UTI: 'public.png' });
-        return true;
+        await Sharing.shareAsync(uri, { mimeType: 'image/png', dialogTitle: card.title, UTI: 'public.png' });
+      } else {
+        await Share.share({ message: `${text}\n${card.pageUrl}`, url: card.pageUrl, title: card.title });
       }
-      return false;
     } catch (err: any) {
       console.error('[Award] share failed:', err?.message);
-      return false;
+      feedback.error("Couldn't open sharing. Use Copy link instead.");
     } finally {
       setBusy(false);
     }
   };
 
-  const share = async () => {
-    const ok = await shareImage(card.title);
-    if (ok) return;
-    try {
-      await Share.share({ message: `${shareText}\n${card.pageUrl}`, url: card.pageUrl, title: card.title });
-    } catch {
-      feedback.error("Couldn't open sharing. Use Copy link instead.");
-    }
-  };
-
   const save = async () => {
-    const ok = await shareImage('Save award card');
-    if (!ok) feedback.error("Couldn't prepare the image. Try again.");
+    if (!card || busy) return;
+    setBusy(true);
+    try {
+      const uri = await capture();
+      if (await Sharing.isAvailableAsync()) {
+        await Sharing.shareAsync(uri, { mimeType: 'image/png', dialogTitle: 'Save image', UTI: 'public.png' });
+      } else {
+        feedback.error('Saving isn’t available on this phone.');
+      }
+    } catch (err: any) {
+      console.error('[Award] save failed:', err?.message);
+      feedback.error("Couldn't make the image. Try again.");
+    } finally {
+      setBusy(false);
+    }
   };
 
   const copy = async () => {
-    try {
-      await Clipboard.setStringAsync(card.pageUrl);
-      feedback.success('Link copied', { id: 'award-share' });
-    } catch {
-      feedback.info(`Copy this link: ${card.pageUrl}`);
-    }
+    try { await Clipboard.setStringAsync(card.pageUrl); flash('Link copied'); } catch { feedback.info(`Copy this link: ${card.pageUrl}`); }
   };
 
-  const openWinner = () => {
-    if (!card) return;
-    if (card.targetType === 'song' && card.songId) navigation.navigate('Song', { songId: card.songId });
-    else if (card.artistId) navigation.navigate('Artist', { artistId: card.artistId });
-  };
+  if (error) {
+    return (
+      <View style={[styles.root, styles.center, { padding: 24 }]}>
+        <Text style={styles.error}>{error}</Text>
+        <Pressable onPress={goBack} style={[styles.btn, { marginTop: 14 }]}><Text style={styles.btnText}>Go back</Text></Pressable>
+      </View>
+    );
+  }
+  if (!card) return <View style={[styles.root, styles.center]}><UnisLoader label="Loading award…" /></View>;
 
-  const cardWidth = Math.min(width - 32, 520);
+  const isSong = card.targetType === 'song';
+  const thumb = buildUrl(isSong ? card.artworkUrl : card.photoUrl);
+  const initial = String((isSong ? card.songTitle : card.username) || '?').trim().charAt(0).toUpperCase();
+  const award = `${isSong ? 'Song' : 'Artist'} of the ${card.unit || 'Day'}`;
+  const winnerName = isSong ? card.songTitle : card.username;
+  const period = card.periodLabel ? card.periodLabel.charAt(0).toUpperCase() + card.periodLabel.slice(1) : '';
+  const where = [card.jurisdiction, card.genre, period].filter(Boolean).join(' · ');
+  const edition = Number(card.edition) > 0 ? `№ ${String(card.edition).padStart(3, '0')}` : null;
+  const tier = tierForInterval(card.interval);
+  const openWinner = () => (isSong && card.songId ? openScreen('Song', { songId: card.songId }) : openScreen('Artist', { artistId: card.artistId }));
+  const cardW = Math.min(width - 48, 340);
+
+  // The share image: 360 wide, captured at 1080.
+  const shotH = format === 'story' ? 640 : 450;
+  const foil = (w: number, touch: boolean) => (
+    <FoilCard
+      tier={tier as any}
+      kicker={award}
+      art={thumb}
+      initial={initial}
+      title={winnerName}
+      subtitle={isSong ? card.username : card.genre}
+      footLeft={`Voted by ${card.jurisdiction}`}
+      footRight={edition || undefined}
+      size="hero"
+      touch={touch}
+      width={w}
+      label={`${card.title} card: ${isSong ? `“${winnerName}” by ${card.username}` : winnerName}${edition ? `, ${edition}` : ''}`}
+    />
+  );
 
   return (
-    <ScrollView contentContainerStyle={styles.page}>
-      {!!error && <Text style={styles.error} accessibilityRole="alert">{error}</Text>}
-      {!card && !error && <ActivityIndicator color="#fff" style={{ marginTop: 60 }} />}
+    <View style={styles.root}>
+      <ScrollView contentContainerStyle={{ paddingTop: insets.top + 8, paddingBottom: lift + 120, paddingHorizontal: 20 }}>
+        <Pressable onPress={goBack} style={styles.back} accessibilityLabel="Back"><ArrowLeft /></Pressable>
+        <Text style={styles.award} accessibilityLabel={`${award}: ${isSong ? `“${winnerName}” by ${card.username}` : winnerName}`}>{award}</Text>
+        {!!where && <Text style={styles.where}>{where}</Text>}
 
-      {card && (
-        <>
-          <View style={styles.cardWrap} accessibilityLabel={`${card.title}: ${card.targetType === 'song' ? card.songTitle : card.username}`}>
-            <AwardCard ref={svgRef} card={card} width={cardWidth} />
-          </View>
+        <View style={styles.stage}>
+          {foil(cardW, !still)}
+          {!still && <Text style={styles.hint}>Drag across the card to catch the light</Text>}
+        </View>
 
-          <Text style={[styles.kicker, { color: t.textAccent }]}>{card.title}</Text>
-          <Text style={styles.name}>{card.targetType === 'song' ? `“${card.songTitle}”` : card.username}</Text>
-          {card.targetType === 'song' && <Text style={styles.by}>by {card.username}</Text>}
-          <Text style={styles.period}>For {card.periodLabel}</Text>
+        <Text style={styles.note}>{card.jurisdiction}’s votes, plays and likes decided it.</Text>
 
-          {!!card.photoUrl && <Image source={{ uri: buildUrl(card.photoUrl) || undefined }} style={styles.photo} accessibilityLabel={card.username} />}
-
-          <Text style={styles.note}>{card.jurisdiction}{'’'}s votes, plays and likes decided it.</Text>
-
-          <View style={styles.actions}>
-            <Pressable style={[styles.btn, { backgroundColor: t.primary }]} onPress={share} disabled={busy}>
-              {busy ? <ActivityIndicator color="#fff" /> : <Text style={styles.btnText}>Share</Text>}
+        <View style={styles.shape} accessibilityLabel="Share as">
+          {(['story', 'post'] as const).map((f) => (
+            <Pressable key={f} onPress={() => setFormat(f)} style={[styles.shapeBtn, format === f && styles.shapeOn]} accessibilityState={{ selected: format === f }}>
+              <Text style={[styles.shapeText, format === f && { color: '#07090f' }]}>{f === 'story' ? 'Story' : 'Post'} <Text style={{ opacity: 0.6 }}>{f === 'story' ? '9:16' : '4:5'}</Text></Text>
             </Pressable>
-            <Pressable style={styles.btnGhost} onPress={save} disabled={busy}><Text style={styles.btnText}>Save image</Text></Pressable>
-            <Pressable style={styles.btnGhost} onPress={copy}><Text style={styles.btnText}>Copy link</Text></Pressable>
-          </View>
+          ))}
+        </View>
 
-          <View style={styles.links}>
-            <Text style={[styles.link, { color: t.textAccent }]} onPress={openWinner}>
-              {card.targetType === 'song' ? 'Play the song' : `See ${card.username}’s page`}
-            </Text>
-            <Text style={[styles.link, { color: t.textAccent }]} onPress={() => navigation.navigate('Vote')}>Vote in today{'’'}s races</Text>
+        <View style={{ gap: 10 }}>
+          <Pressable onPress={share} disabled={busy} style={[styles.btn, { flexDirection: 'row', gap: 8, backgroundColor: t.primary }, busy && { opacity: 0.6 }]}><ShareIcon /><Text style={styles.btnText}>{busy ? 'Making the card…' : 'Share card'}</Text></Pressable>
+          <View style={{ flexDirection: 'row', gap: 10 }}>
+            <Pressable onPress={save} disabled={busy} style={[styles.btn, { flex: 1 }]}><Text style={styles.btnText}>Save image</Text></Pressable>
+            <Pressable onPress={copy} style={[styles.btn, { flex: 1 }]}><Text style={styles.btnText}>Copy link</Text></Pressable>
           </View>
-        </>
-      )}
-    </ScrollView>
+        </View>
+
+        <View style={styles.winner}>
+          {thumb ? <Image source={{ uri: thumb }} style={[styles.winnerArt, !isSong && { borderRadius: 26 }]} />
+            : <View style={[styles.winnerArt, styles.blank, { backgroundColor: mix(t.primary, '#07090f', 0.35) }, !isSong && { borderRadius: 26 }]}><Text style={styles.blankText}>{initial}</Text></View>}
+          <View style={{ flex: 1, minWidth: 0 }}>
+            <Text style={styles.winnerName} numberOfLines={1}>{winnerName}</Text>
+            <Text style={styles.winnerSub} numberOfLines={1}>{isSong ? card.username : [card.jurisdiction, card.genre].filter(Boolean).join(' · ')}</Text>
+          </View>
+          <Pressable onPress={openWinner} style={[styles.go, { backgroundColor: rgba(t.primary, 0.5) }]}>
+            {isSong && <PlayIcon />}<Text style={styles.goText}>{isSong ? 'Play the song' : 'See their page'}</Text>
+          </Pressable>
+        </View>
+        <View style={styles.links}>
+          {isSong && <Text style={styles.link} onPress={() => openScreen('Artist', { artistId: card.artistId })}>See {card.username}’s page</Text>}
+          <Text style={styles.link} onPress={() => openScreen('Vote')}>Vote in today’s races</Text>
+        </View>
+      </ScrollView>
+
+      {/* The share image, laid out off screen and captured on demand. */}
+      <View style={styles.offscreen} pointerEvents="none">
+        <View ref={shotRef} collapsable={false} style={[styles.shot, { height: shotH }]}>
+          <LinearGradient colors={['#07080c', mix('#07080c', t.primary, 0.25)]} style={StyleSheet.absoluteFill} />
+          {!!thumb && <Image source={{ uri: thumb }} blurRadius={45} style={[StyleSheet.absoluteFill, { opacity: 0.35 }]} />}
+          <View style={styles.shotTop}><UnisWordmark height={18} /><Text style={styles.shotHost}>unismusic.com</Text></View>
+          <View style={{ alignItems: 'center' }}>{foil(format === 'story' ? 280 : 230, false)}</View>
+          <Text style={styles.shotFoot} numberOfLines={2}>{card.jurisdiction} voted. See it on Unis.</Text>
+        </View>
+      </View>
+    </View>
   );
-};
+}
 
 const styles = StyleSheet.create({
-  page: { padding: 16, paddingBottom: 160, alignItems: 'center' },
-  error: { color: '#fca5a5', fontSize: 15, marginTop: 60, textAlign: 'center' },
-  cardWrap: { borderRadius: 18, overflow: 'hidden', marginBottom: 18 },
-  kicker: { fontSize: 12.5, fontWeight: '800', letterSpacing: 1, textTransform: 'uppercase', alignSelf: 'stretch' },
-  name: { color: '#fff', fontSize: 32, fontWeight: '900', letterSpacing: -0.6, alignSelf: 'stretch', marginTop: 4 },
-  by: { color: 'rgba(255,255,255,0.75)', fontSize: 16, alignSelf: 'stretch', marginTop: 2 },
-  period: { color: 'rgba(255,255,255,0.6)', fontSize: 14, alignSelf: 'stretch', marginTop: 6 },
-  photo: { width: 120, height: 120, borderRadius: 60, marginTop: 16, alignSelf: 'flex-start' },
-  note: { color: 'rgba(255,255,255,0.65)', fontSize: 14, alignSelf: 'stretch', marginTop: 14 },
-  actions: { flexDirection: 'row', flexWrap: 'wrap', gap: 10, alignSelf: 'stretch', marginTop: 18 },
-  btn: { paddingHorizontal: 22, paddingVertical: 12, borderRadius: 999, minWidth: 96, alignItems: 'center' },
-  btnGhost: { paddingHorizontal: 18, paddingVertical: 12, borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.08)' },
-  btnText: { color: '#fff', fontWeight: '800', fontSize: 14.5 },
-  links: { alignSelf: 'stretch', gap: 12, marginTop: 22 },
-  link: { fontSize: 15, fontWeight: '700' },
+  root: { flex: 1, backgroundColor: '#07090f' },
+  center: { alignItems: 'center', justifyContent: 'center' },
+  error: { color: 'rgba(255,255,255,0.8)', fontSize: 15, textAlign: 'center' },
+  back: { width: 42, height: 42, borderRadius: 21, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(255,255,255,0.08)', marginBottom: 12 },
+  award: { color: '#fff', fontSize: 30, fontFamily: SERIF, fontStyle: 'italic', textAlign: 'center' },
+  where: { color: 'rgba(255,255,255,0.7)', fontSize: 14, textAlign: 'center', marginTop: 4 },
+  stage: { alignItems: 'center', marginTop: 22, gap: 12 },
+  hint: { color: 'rgba(255,255,255,0.55)', fontSize: 12.5 },
+  note: { color: 'rgba(255,255,255,0.75)', fontSize: 14, textAlign: 'center', marginTop: 20 },
+  shape: { flexDirection: 'row', alignSelf: 'center', padding: 3, borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.08)', marginVertical: 16 },
+  shapeBtn: { paddingHorizontal: 18, height: 34, borderRadius: 999, justifyContent: 'center' },
+  shapeOn: { backgroundColor: '#fff' },
+  shapeText: { color: '#fff', fontSize: 13.5, fontWeight: '800' },
+  btn: { height: 50, borderRadius: 25, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(255,255,255,0.1)', paddingHorizontal: 18 },
+  btnText: { color: '#fff', fontSize: 15, fontWeight: '800' },
+  winner: { flexDirection: 'row', alignItems: 'center', gap: 12, padding: 12, borderRadius: 18, backgroundColor: 'rgba(255,255,255,0.06)', marginTop: 24 },
+  winnerArt: { width: 52, height: 52, borderRadius: 8 },
+  blank: { alignItems: 'center', justifyContent: 'center' },
+  blankText: { color: '#fff', fontSize: 20, fontWeight: '800' },
+  winnerName: { color: '#fff', fontSize: 15.5, fontWeight: '800' },
+  winnerSub: { color: 'rgba(255,255,255,0.65)', fontSize: 13, marginTop: 1 },
+  go: { flexDirection: 'row', alignItems: 'center', gap: 6, height: 36, paddingHorizontal: 12, borderRadius: 18 },
+  goText: { color: '#fff', fontSize: 13, fontWeight: '800' },
+  links: { alignItems: 'center', gap: 10, marginTop: 18 },
+  link: { color: '#fff', fontSize: 14, fontWeight: '700', textDecorationLine: 'underline' },
+  offscreen: { position: 'absolute', left: -10000, top: 0 },
+  shot: { width: 360, overflow: 'hidden', justifyContent: 'space-between', paddingVertical: 36 },
+  shotTop: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 28 },
+  shotHost: { color: 'rgba(255,255,255,0.85)', fontSize: 11, fontWeight: '700' },
+  shotFoot: { color: 'rgba(255,255,255,0.8)', fontSize: 13, fontWeight: '700', textAlign: 'center', paddingHorizontal: 28 },
 });
-
-export default AwardScreen;
